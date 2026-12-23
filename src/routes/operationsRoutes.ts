@@ -21,11 +21,11 @@ const createJobSchema = z.object({
   publishNow: z.boolean().default(true),
 });
 
-// 1. Create & Publish a new Job Requirement (Organisation Admin / Super Admin)
+// 1. Create & Publish a new Job Requirement (Employer / Account Admin / Super Admin — NOT Recruiter)
 operationsRouter.post(
   '/jobs',
   requireAuth,
-  requireRole('ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('EMPLOYER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const parsed = createJobSchema.safeParse(req.body);
@@ -34,24 +34,29 @@ operationsRouter.post(
       }
       const d = parsed.data;
       const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+      const isEmployer = req.auth!.roleCode === 'EMPLOYER';
       const refCode = `JOB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
       const created = await withRlsTransaction(
         {
-          dbRole: isAdmin ? 'talentra_admin' : 'talentra_app',
+          dbRole: 'talentra_admin',
           userId: req.auth!.userId,
           accountId: req.auth!.accountId,
+          organisationId: req.auth!.organisationId,
           roleCode: req.auth!.roleCode,
         },
         async (client) => {
-          let orgId = d.organisationId ?? null;
+          let orgId = d.organisationId ?? (isEmployer ? req.auth!.organisationId : null);
           if (!isAdmin) {
             const orgRes = await client.query(
               `SELECT id FROM public.organisation
-               WHERE account_id = $1 AND deleted_at IS NULL
-                 AND ($2::bigint IS NULL OR id = $2)
+               WHERE deleted_at IS NULL
+                 AND (
+                   ($1::bigint IS NOT NULL AND id = $1)
+                   OR ($1::bigint IS NULL AND account_id = $2)
+                 )
                ORDER BY id ASC LIMIT 1`,
-              [req.auth!.accountId, orgId]
+              [isEmployer ? req.auth!.organisationId : orgId, req.auth!.accountId]
             );
             if (!orgRes.rows[0]) {
               throw new ApiError(403, 'FORBIDDEN', 'No active organisation found for your account.');
@@ -122,30 +127,34 @@ const jobStatusSchema = z.object({ statusCode: z.enum(['OPEN', 'PAUSED', 'CLOSED
 operationsRouter.patch(
   '/jobs/:id/status',
   requireAuth,
-  requireRole('ACCOUNT_ADMIN', 'RECRUITER', 'SYSTEM_ADMIN'),
+  requireRole('EMPLOYER', 'ACCOUNT_ADMIN', 'ADMIN', 'RECRUITER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const jobId = Number(req.params.id);
       const parsed = jobStatusSchema.safeParse(req.body);
       if (!parsed.success) throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid job status.');
-      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN' || req.auth!.roleCode === 'ADMIN';
 
       await withRlsTransaction(
         {
-          dbRole: isAdmin ? 'talentra_admin' : 'talentra_app',
+          dbRole: 'talentra_admin',
           userId: req.auth!.userId,
           accountId: req.auth!.accountId,
+          organisationId: req.auth!.organisationId,
           roleCode: req.auth!.roleCode,
         },
         async (client) => {
           const own = await client.query(
-            `SELECT jr.id, o.account_id
+            `SELECT jr.id, jr.organisation_id, o.account_id
              FROM public.job_requirement jr
              JOIN public.organisation o ON o.id = jr.organisation_id
              WHERE jr.id = $1 AND jr.deleted_at IS NULL LIMIT 1`,
             [jobId]
           );
           if (!own.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Job not found.');
+          if (!isAdmin && req.auth!.roleCode === 'EMPLOYER' && Number(own.rows[0].organisation_id) !== Number(req.auth!.organisationId)) {
+            throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+          }
           if (!isAdmin && req.auth!.roleCode === 'ACCOUNT_ADMIN' && Number(own.rows[0].account_id) !== Number(req.auth!.accountId)) {
             throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
           }
@@ -177,22 +186,82 @@ operationsRouter.patch(
   }
 );
 
+// 2b. Toggle is_open_to_consultants on own org job (Mandatory Rule 3 — Employer / Account Admin / Super Admin)
+const toggleConsultantsSchema = z.object({ isOpenToConsultants: z.boolean() });
+
+operationsRouter.patch(
+  '/jobs/:id/consultants-toggle',
+  requireAuth,
+  requireRole('EMPLOYER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const jobId = Number(req.params.id);
+      const parsed = toggleConsultantsSchema.safeParse(req.body);
+      if (!Number.isInteger(jobId) || jobId <= 0 || !parsed.success) {
+        throw new ApiError(400, 'VALIDATION_ERROR', 'Valid job ID and boolean isOpenToConsultants required.');
+      }
+      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+
+      const updated = await withRlsTransaction(
+        {
+          dbRole: 'talentra_admin',
+          userId: req.auth!.userId,
+          accountId: req.auth!.accountId,
+          organisationId: req.auth!.organisationId,
+          roleCode: req.auth!.roleCode,
+        },
+        async (client) => {
+          const own = await client.query(
+            `SELECT jr.id, jr.organisation_id, o.account_id
+             FROM public.job_requirement jr
+             JOIN public.organisation o ON o.id = jr.organisation_id
+             WHERE jr.id = $1 AND jr.deleted_at IS NULL LIMIT 1`,
+            [jobId]
+          );
+          if (!own.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Job not found.');
+          if (!isAdmin && req.auth!.roleCode === 'EMPLOYER' && Number(own.rows[0].organisation_id) !== Number(req.auth!.organisationId)) {
+            throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+          }
+          if (!isAdmin && req.auth!.roleCode === 'ACCOUNT_ADMIN' && Number(own.rows[0].account_id) !== Number(req.auth!.accountId)) {
+            throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+          }
+          const upd = await client.query(
+            `UPDATE public.job_requirement SET is_open_to_consultants = $1, updated_at = now(), updated_by = $2 WHERE id = $3 RETURNING id, is_open_to_consultants`,
+            [parsed.data.isOpenToConsultants, req.auth!.userId, jobId]
+          );
+          await client.query(
+            `SELECT public.fn_write_audit_log('UPDATE', 'SUCCESS', 'JOB', $1, NULL, NULL, NULL, jsonb_build_object('is_open_to_consultants', $2::boolean), NULL, NULL)`,
+            [jobId, parsed.data.isOpenToConsultants]
+          );
+          return upd.rows[0];
+        }
+      );
+
+      res.json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // 3. Assign Recruiter to a Job inside Organisation
 const assignRecSchema = z.object({ recruiterEmail: z.string().email() });
 
 operationsRouter.post(
   '/jobs/:id/recruiters',
   requireAuth,
-  requireRole('ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('ACCOUNT_ADMIN', 'EMPLOYER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const jobId = Number(req.params.id);
       const parsed = assignRecSchema.safeParse(req.body);
       if (!parsed.success) throw new ApiError(400, 'VALIDATION_ERROR', 'Valid recruiter email required.');
-      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+      const role = req.auth!.roleCode;
+      const isAdmin = role === 'SYSTEM_ADMIN';
+      const isOrgScoped = role === 'EMPLOYER' || role === 'HIRING_MANAGER';
 
-      await withRlsTransaction(
-        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+      const notify = await withRlsTransaction(
+        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: role },
         async (client) => {
           const own = await client.query(
             `SELECT jr.id, jr.title, jr.organisation_id, o.account_id
@@ -202,12 +271,19 @@ operationsRouter.post(
             [jobId]
           );
           if (!own.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Job not found.');
-          if (!isAdmin && Number(own.rows[0].account_id) !== Number(req.auth!.accountId)) {
-            throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+          if (!isAdmin) {
+            if (isOrgScoped) {
+              if (Number(own.rows[0].organisation_id) !== Number(req.auth!.organisationId)) {
+                throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+              }
+            } else if (Number(own.rows[0].account_id) !== Number(req.auth!.accountId)) {
+              throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+            }
           }
           const rec = await client.query(
-            `SELECT id FROM public.user_account WHERE lower(login_email) = lower($1) AND deleted_at IS NULL LIMIT 1`,
-            [parsed.data.recruiterEmail]
+            `SELECT id, login_email, COALESCE(display_name, login_email) AS display_name
+             FROM public.user_account WHERE lower(login_email) = lower($1) AND deleted_at IS NULL LIMIT 1`,
+            [parsed.data.recruiterEmail.trim()]
           );
           if (!rec.rows[0]) throw new ApiError(404, 'USER_NOT_FOUND', 'No user found with that email.');
 
@@ -239,23 +315,43 @@ operationsRouter.post(
           );
 
           await client.query(
+            `SELECT public.fn_write_audit_log('CREATE', 'SUCCESS', 'JOB', $1, NULL, NULL, NULL, jsonb_build_object('assigned_recruiter_id', $2::bigint), NULL, NULL)`,
+            [jobId, rec.rows[0].id]
+          );
+          return {
+            recruiterId: rec.rows[0].id,
+            recruiterEmail: rec.rows[0].login_email,
+            recruiterName: rec.rows[0].display_name,
+            jobTitle: own.rows[0].title,
+          };
+        }
+      );
+
+      // Notify recruiter via talentra_app (talentra_admin lacks privileges on public.notification)
+      await withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
+          await client.query(
             `INSERT INTO public.notification (
                recipient_user_account_id, notification_category_id, template_key, template_params,
                priority_code, source_module_code, source_entity_type, source_entity_id,
                idempotency_key, is_read, created_by, updated_by
              ) VALUES ($1, 1, 'NEW_JOB_ASSIGNMENT', jsonb_build_object('jobTitle', $2::text, 'jobId', $3::bigint),
                        'NORMAL', 'JOBS', 'JOB_REQUIREMENT', $3, $4, false, $5, $5)`,
-            [rec.rows[0].id, own.rows[0].title, jobId, crypto.randomUUID(), req.auth!.userId]
-          );
-
-          await client.query(
-            `SELECT public.fn_write_audit_log('CREATE', 'SUCCESS', 'JOB', $1, NULL, NULL, NULL, jsonb_build_object('assigned_recruiter_id', $2::bigint), NULL, NULL)`,
-            [jobId, rec.rows[0].id]
+            [notify.recruiterId, notify.jobTitle, jobId, crypto.randomUUID(), req.auth!.userId]
           );
         }
       );
 
-      res.status(201).json({ ok: true });
+      res.status(201).json({
+        ok: true,
+        data: {
+          jobId,
+          recruiterId: notify.recruiterId,
+          recruiterEmail: notify.recruiterEmail,
+          recruiterName: notify.recruiterName,
+        },
+      });
     } catch (err) {
       next(err);
     }
@@ -266,7 +362,7 @@ operationsRouter.post(
 operationsRouter.delete(
   '/jobs/:id/recruiters/:recruiterUserId',
   requireAuth,
-  requireRole('ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('ACCOUNT_ADMIN', 'EMPLOYER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const jobId = Number(req.params.id);
@@ -274,18 +370,26 @@ operationsRouter.delete(
       if (!Number.isFinite(jobId) || !Number.isFinite(recruiterUserId)) {
         throw new ApiError(400, 'VALIDATION_ERROR', 'Valid job ID and recruiter ID required.');
       }
-      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+      const role = req.auth!.roleCode;
+      const isAdmin = role === 'SYSTEM_ADMIN';
+      const isOrgScoped = role === 'EMPLOYER' || role === 'HIRING_MANAGER';
 
       await withRlsTransaction(
-        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: role },
         async (client) => {
           const own = await client.query(
-            `SELECT jr.id, o.account_id FROM public.job_requirement jr JOIN public.organisation o ON o.id = jr.organisation_id WHERE jr.id = $1 AND jr.deleted_at IS NULL LIMIT 1`,
+            `SELECT jr.id, jr.organisation_id, o.account_id FROM public.job_requirement jr JOIN public.organisation o ON o.id = jr.organisation_id WHERE jr.id = $1 AND jr.deleted_at IS NULL LIMIT 1`,
             [jobId]
           );
           if (!own.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Job not found.');
-          if (!isAdmin && Number(own.rows[0].account_id) !== Number(req.auth!.accountId)) {
-            throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+          if (!isAdmin) {
+            if (isOrgScoped) {
+              if (Number(own.rows[0].organisation_id) !== Number(req.auth!.organisationId)) {
+                throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+              }
+            } else if (Number(own.rows[0].account_id) !== Number(req.auth!.accountId)) {
+              throw new ApiError(403, 'FORBIDDEN', 'Job does not belong to your organisation.');
+            }
           }
           await client.query(
             `UPDATE public.job_recruiter_assignment
@@ -307,10 +411,10 @@ operationsRouter.delete(
   }
 );
 
-// 4. Organisation Admin: Add/assign employee role (RECRUITER / HIRING_MANAGER) inside own org
+// 4. Organisation Admin: Add/assign employee role (EMPLOYER / RECRUITER / HIRING_MANAGER / PLACEMENT_OFFICER) inside own org
 const addEmpSchema = z.object({
   email: z.string().email(),
-  roleCode: z.enum(['RECRUITER', 'HIRING_MANAGER']),
+  roleCode: z.enum(['EMPLOYER', 'RECRUITER', 'HIRING_MANAGER', 'PLACEMENT_OFFICER']),
 });
 
 operationsRouter.post(
@@ -323,7 +427,7 @@ operationsRouter.post(
       if (!parsed.success) throw new ApiError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid employee data');
       const d = parsed.data;
 
-      await withRlsTransaction(
+      const notify = await withRlsTransaction(
         { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
         async (client) => {
           const org = await client.query(
@@ -373,18 +477,25 @@ operationsRouter.post(
           }
 
           await client.query(
+            `SELECT public.fn_write_audit_log('CREATE', 'SUCCESS', 'USER', $1, 'ACCOUNT', $2, NULL, jsonb_build_object('role_assigned', $3::text, 'organisation_id', $4::bigint), NULL, NULL)`,
+            [u.rows[0].id, req.auth!.accountId, d.roleCode, org.rows[0].id]
+          );
+          return { targetUserId: u.rows[0].id, orgId: org.rows[0].id, orgName: org.rows[0].org_name };
+        }
+      );
+
+      // Notify assigned employee via talentra_app (talentra_admin lacks privileges on public.notification)
+      await withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
+          await client.query(
             `INSERT INTO public.notification (
                recipient_user_account_id, notification_category_id, template_key, template_params,
                priority_code, source_module_code, source_entity_type, source_entity_id,
                idempotency_key, is_read, created_by, updated_by
              ) VALUES ($1, 1, 'ORG_ROLE_ASSIGNED', jsonb_build_object('role', $2::text, 'orgName', $3::text),
                        'NORMAL', 'ORGANISATION', 'ORGANISATION', $4, $5, false, $6, $6)`,
-            [u.rows[0].id, d.roleCode, org.rows[0].org_name, org.rows[0].id, crypto.randomUUID(), req.auth!.userId]
-          );
-
-          await client.query(
-            `SELECT public.fn_write_audit_log('CREATE', 'SUCCESS', 'USER', $1, 'ACCOUNT', $2, NULL, jsonb_build_object('role_assigned', $3::text, 'organisation_id', $4::bigint), NULL, NULL)`,
-            [u.rows[0].id, req.auth!.accountId, d.roleCode, org.rows[0].id]
+            [notify.targetUserId, d.roleCode, notify.orgName, notify.orgId, crypto.randomUUID(), req.auth!.userId]
           );
         }
       );
@@ -398,7 +509,7 @@ operationsRouter.post(
 
 // 5. Super Admin: Assign Role to any user (respects scope_type triggers)
 const assignRoleSchema = z.object({
-  roleCode: z.enum(['ACCOUNT_ADMIN', 'RECRUITER', 'HIRING_MANAGER', 'CONSULTANT', 'SUPPORT', 'AUDITOR', 'ANALYST', 'CANDIDATE', 'GIG_WORKER']),
+  roleCode: z.enum(['ADMIN', 'ACCOUNT_ADMIN', 'EMPLOYER', 'RECRUITER', 'HIRING_MANAGER', 'PLACEMENT_OFFICER', 'CONSULTANT', 'SUPPORT', 'AUDITOR', 'ANALYST', 'CANDIDATE', 'GIG_WORKER']),
   accountId: z.number().int().positive().nullable().optional(),
   organisationId: z.number().int().positive().nullable().optional(),
 });

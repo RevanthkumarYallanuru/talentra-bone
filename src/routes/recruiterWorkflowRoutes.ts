@@ -99,7 +99,7 @@ recruiterWorkflowRouter.get(
               [candId]
             ),
             client.query(
-              `SELECT project_title, role_played, description, project_url, repo_url, outcome_summary
+              `SELECT project_title, role_played, description, NULL::text AS project_url, NULL::text AS repo_url, outcome_summary
                FROM public.profile_project WHERE candidate_profile_id = $1 AND deleted_at IS NULL`,
               [candId]
             ),
@@ -130,7 +130,7 @@ recruiterWorkflowRouter.get(
             ),
             client.query(
               `SELECT ai.id, ai.scheduled_at, ai.source_timezone, ai.duration_minutes,
-                      ai.meeting_link_or_loc, ai.instructions, im.name AS mode_name,
+                      ai.meeting_link_or_loc, NULL::text AS instructions, im.name AS mode_name,
                       ir.name AS round_name, ist.code AS status_code, ist.name AS status_name,
                       COALESCE(json_agg(json_build_object(
                         'rating', inf.rating, 'strengths', inf.strengths, 'concerns', inf.concerns,
@@ -238,15 +238,26 @@ recruiterWorkflowRouter.post(
           const ins = await client.query(
             `INSERT INTO public.application_interview (
                job_application_id, interview_round_id, interview_mode_id, interview_status_id,
-               scheduled_at, source_timezone, duration_minutes, meeting_link_or_loc, instructions,
+               scheduled_at, source_timezone, duration_minutes, meeting_link_or_loc,
                created_by, updated_by
-             ) VALUES ($1, $2, $3, 1, $4::timestamptz, $5, $6, $7, $8, $9, $9)
+             ) VALUES ($1, $2, $3, 1, $4::timestamptz, $5, $6, $7, $8, $8)
              RETURNING id, scheduled_at`,
-            [d.jobApplicationId, d.interviewRoundId, d.interviewModeId, d.scheduledAt, d.sourceTimezone, d.durationMinutes, d.meetingLinkOrLoc ?? null, d.instructions ?? null, req.auth!.userId]
+            [d.jobApplicationId, d.interviewRoundId, d.interviewModeId, d.scheduledAt, d.sourceTimezone, d.durationMinutes, d.meetingLinkOrLoc ?? null, req.auth!.userId]
           );
           const interviewId = Number(ins.rows[0].id);
+          return {
+            interviewId,
+            scheduledAt: ins.rows[0].scheduled_at,
+            candidateUserId: app.candidate_user_id,
+            jobTitle: String(app.job_title),
+          };
+        }
+      );
 
-          // Notify candidate
+      // Notify candidate via talentra_app (talentra_admin lacks privileges on public.notification)
+      await withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
           await client.query(
             `INSERT INTO public.notification (
                recipient_user_account_id, notification_category_id, template_key, template_params,
@@ -254,12 +265,11 @@ recruiterWorkflowRouter.post(
                idempotency_key, is_read, created_by, updated_by
              ) VALUES ($1, 1, 'INTERVIEW_SCHEDULED', jsonb_build_object('jobTitle', $2::text, 'scheduledAt', $3::text),
                        'HIGH', 'INTERVIEWS', 'APPLICATION_INTERVIEW', $4, $5, false, $6, $6)`,
-            [app.candidate_user_id, String(app.job_title), d.scheduledAt, interviewId, crypto.randomUUID(), req.auth!.userId]
+            [created.candidateUserId, created.jobTitle, d.scheduledAt, created.interviewId, crypto.randomUUID(), req.auth!.userId]
           );
-          return { interviewId, scheduledAt: ins.rows[0].scheduled_at };
         }
       );
-      res.status(201).json({ data: created });
+      res.status(201).json({ data: { interviewId: created.interviewId, scheduledAt: created.scheduledAt } });
     } catch (err) {
       next(err);
     }
@@ -286,7 +296,7 @@ recruiterWorkflowRouter.patch(
       const d = parsed.data;
       const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
 
-      await withRlsTransaction(
+      const notifyTarget = await withRlsTransaction(
         {
           dbRole: isAdmin ? 'talentra_admin' : 'talentra_app',
           userId: req.auth!.userId,
@@ -302,14 +312,20 @@ recruiterWorkflowRouter.patch(
             `UPDATE public.application_interview
              SET scheduled_at = COALESCE($2::timestamptz, scheduled_at),
                  meeting_link_or_loc = COALESCE($3, meeting_link_or_loc),
-                 instructions = COALESCE($4, instructions),
-                 interview_status_id = COALESCE($5, interview_status_id),
-                 updated_at = now(), updated_by = $6
+                 interview_status_id = COALESCE($4, interview_status_id),
+                 updated_at = now(), updated_by = $5
              WHERE id = $1`,
-            [interviewId, d.scheduledAt ?? null, d.meetingLinkOrLoc ?? null, d.instructions ?? null, d.interviewStatusId ?? null, req.auth!.userId]
+            [interviewId, d.scheduledAt ?? null, d.meetingLinkOrLoc ?? null, d.interviewStatusId ?? null, req.auth!.userId]
           );
+          return { candidateUserId: app.candidate_user_id, jobTitle: String(app.job_title) };
+        }
+      );
 
-          const tmpl = d.interviewStatusId === 3 ? 'INTERVIEW_CANCELLED' : d.scheduledAt ? 'INTERVIEW_RESCHEDULED' : 'INTERVIEW_UPDATED';
+      // Notify candidate via talentra_app (talentra_admin lacks privileges on public.notification)
+      const tmpl = d.interviewStatusId === 3 ? 'INTERVIEW_CANCELLED' : d.scheduledAt ? 'INTERVIEW_RESCHEDULED' : 'INTERVIEW_UPDATED';
+      await withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
           await client.query(
             `INSERT INTO public.notification (
                recipient_user_account_id, notification_category_id, template_key, template_params,
@@ -317,7 +333,7 @@ recruiterWorkflowRouter.patch(
                idempotency_key, is_read, created_by, updated_by
              ) VALUES ($1, 1, $2, jsonb_build_object('jobTitle', $3::text),
                        'HIGH', 'INTERVIEWS', 'APPLICATION_INTERVIEW', $4, $5, false, $6, $6)`,
-            [app.candidate_user_id, tmpl, String(app.job_title), interviewId, crypto.randomUUID(), req.auth!.userId]
+            [notifyTarget.candidateUserId, tmpl, notifyTarget.jobTitle, interviewId, crypto.randomUUID(), req.auth!.userId]
           );
         }
       );

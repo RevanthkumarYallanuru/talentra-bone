@@ -4,6 +4,7 @@ import rateLimit from 'express-rate-limit';
 import {
   loginWithPassword,
   registerCandidate,
+  resolveUserAuth,
   changePasswordAndRotateSessions,
   logoutSession,
 } from '../services/authService.js';
@@ -64,6 +65,25 @@ authRouter.post('/login', authLimiter, async (req, res, next) => {
 
 authRouter.post('/register', authLimiter, async (req, res, next) => {
   try {
+    // Mandatory Rule 5: Recruiters cannot register candidate accounts on their behalf
+    const bearer = req.headers.authorization?.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : null;
+    const token = bearer || req.cookies?.[SESSION_COOKIE_NAME];
+    if (token) {
+      const caller = await resolveUserAuth(token);
+      if (caller) {
+        const callerRoles = caller.roles?.length ? caller.roles.map((r) => r.roleCode) : [caller.roleCode];
+        if (callerRoles.includes('RECRUITER')) {
+          throw new ApiError(
+            403,
+            'RECRUITER_CANNOT_REGISTER_CANDIDATE',
+            'Recruiters are not permitted to register candidate accounts.'
+          );
+        }
+      }
+    }
+
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       throw new ApiError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid input');

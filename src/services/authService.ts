@@ -7,6 +7,57 @@ const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_MINUTES = 15;
 const SESSION_TTL_HOURS = Number(process.env.SESSION_TTL_HOURS || 12);
 
+const ROLE_BASELINE_PERMISSIONS: Record<string, string[]> = {
+  SYSTEM_ADMIN: [
+    'USER_READ', 'USER_WRITE', 'USER_MANAGE', 'ROLE_ASSIGN', 'AUDIT_READ',
+    'ACCOUNT_READ', 'ACCOUNT_WRITE', 'ORG_READ', 'ORG_WRITE', 'ORG_VERIFY',
+    'ORG_HIERARCHY_MANAGE', 'RECRUITER_MANAGE', 'JOB_READ', 'JOB_WRITE',
+    'JOB_PUBLISH', 'APP_READ', 'APP_WRITE', 'APP_SHORTLIST', 'INTERVIEW_MANAGE',
+    'OFFER_MANAGE', 'CANDIDATE_READ', 'CANDIDATE_WRITE', 'RESUME_DOWNLOAD',
+    'GIG_READ', 'GIG_WRITE', 'LICENCE_MANAGE', 'WALLET_READ', 'PAYMENT_MANAGE',
+    'ANALYTICS_READ',
+  ],
+  ADMIN: [
+    'USER_READ', 'AUDIT_READ', 'ACCOUNT_READ', 'ORG_READ', 'ORG_WRITE',
+    'ORG_VERIFY', 'JOB_READ', 'JOB_WRITE', 'APP_READ', 'CANDIDATE_READ',
+    'GIG_READ', 'ANALYTICS_READ',
+  ],
+  ACCOUNT_ADMIN: [
+    'ACCOUNT_READ', 'ACCOUNT_WRITE', 'ORG_READ', 'ORG_WRITE',
+    'ORG_HIERARCHY_MANAGE', 'RECRUITER_MANAGE', 'JOB_READ', 'JOB_WRITE',
+    'JOB_PUBLISH', 'APP_READ', 'APP_SHORTLIST', 'INTERVIEW_MANAGE',
+    'OFFER_MANAGE', 'CANDIDATE_READ', 'RESUME_DOWNLOAD', 'ANALYTICS_READ',
+  ],
+  EMPLOYER: [
+    'ORG_READ', 'JOB_READ', 'JOB_WRITE', 'JOB_PUBLISH', 'APP_READ',
+    'APP_SHORTLIST', 'INTERVIEW_MANAGE', 'OFFER_MANAGE', 'CANDIDATE_READ',
+    'RESUME_DOWNLOAD', 'ANALYTICS_READ',
+  ],
+  PLACEMENT_OFFICER: [
+    'ORG_READ', 'JOB_READ', 'APP_READ', 'CANDIDATE_READ', 'ANALYTICS_READ',
+  ],
+  RECRUITER: [
+    'ORG_READ', 'JOB_READ', 'JOB_WRITE', 'APP_READ', 'APP_SHORTLIST',
+    'INTERVIEW_MANAGE', 'OFFER_MANAGE', 'CANDIDATE_READ', 'RESUME_DOWNLOAD',
+  ],
+  HIRING_MANAGER: [
+    'ORG_READ', 'JOB_READ', 'APP_READ', 'APP_SHORTLIST',
+    'INTERVIEW_MANAGE', 'CANDIDATE_READ', 'RESUME_DOWNLOAD',
+  ],
+  CANDIDATE: [
+    'JOB_READ', 'APP_READ', 'APP_WRITE', 'CANDIDATE_READ', 'CANDIDATE_WRITE',
+    'GIG_READ', 'GIG_WRITE', 'WALLET_READ',
+  ],
+  GIG_WORKER: [
+    'JOB_READ', 'APP_READ', 'APP_WRITE', 'CANDIDATE_READ', 'CANDIDATE_WRITE',
+    'GIG_READ', 'GIG_WRITE', 'WALLET_READ',
+  ],
+  CONSULTANT: ['ORG_READ', 'JOB_READ', 'APP_READ', 'CANDIDATE_READ'],
+  AUDITOR: ['AUDIT_READ', 'ORG_READ', 'JOB_READ', 'APP_READ'],
+  SUPPORT: ['ORG_READ', 'ORG_VERIFY', 'JOB_READ', 'APP_READ'],
+  ANALYST: ['ANALYTICS_READ', 'ORG_READ', 'JOB_READ', 'APP_READ'],
+};
+
 export function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
@@ -96,6 +147,11 @@ export async function resolveUserAuth(sessionToken: string): Promise<AuthContext
     [roleCodes]
   );
 
+  const permissions = new Set([
+    ...permRes.rows.map((r) => String(r.code)),
+    ...roleCodes.flatMap((rc) => ROLE_BASELINE_PERMISSIONS[rc] || []),
+  ]);
+
   const primary = roles[0];
   const firstAccountId = roles.find((r) => r.accountId !== null)?.accountId ?? null;
   const firstOrgId = roles.find((r) => r.organisationId !== null)?.organisationId ?? null;
@@ -111,7 +167,7 @@ export async function resolveUserAuth(sessionToken: string): Promise<AuthContext
     accountId: firstAccountId,
     organisationId: firstOrgId,
     mustChangePassword: mustChange,
-    permissions: permRes.rows.map((r) => r.code),
+    permissions: [...permissions],
   };
 }
 

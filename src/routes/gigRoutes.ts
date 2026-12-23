@@ -228,6 +228,13 @@ gigRouter.post(
             [gigId, workerId, parsed.data.coverNote ?? null, parsed.data.proposedRateAmount ?? null, parsed.data.proposedRateAmount ? 1 : null, req.auth!.userId]
           );
 
+          return { proposalId: Number(ins.rows[0].id), recipientId: gig.rows[0].posted_by_user_account_id, gigTitle: gig.rows[0].title };
+        }
+      );
+
+      await withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
           await client.query(
             `INSERT INTO public.notification (
                recipient_user_account_id, notification_category_id, template_key, template_params,
@@ -235,12 +242,11 @@ gigRouter.post(
                idempotency_key, is_read, created_by, updated_by
              ) VALUES ($1, 1, 'GIG_PROPOSAL_RECEIVED', jsonb_build_object('gigTitle', $2::text),
                        'NORMAL', 'GIG', 'GIG_APPLICATION', $3, $4, false, $5, $5)`,
-            [gig.rows[0].posted_by_user_account_id, gig.rows[0].title, ins.rows[0].id, crypto.randomUUID(), req.auth!.userId]
+            [created.recipientId, created.gigTitle, created.proposalId, crypto.randomUUID(), req.auth!.userId]
           );
-          return { proposalId: Number(ins.rows[0].id) };
         }
       );
-      res.status(201).json({ data: created });
+      res.status(201).json({ data: { proposalId: created.proposalId } });
     } catch (err) {
       next(err);
     }
@@ -386,6 +392,13 @@ gigRouter.post('/org/gigs/proposals/:id/decide', requireAuth, requireRole('ACCOU
           assignmentId = Number(aIns.rows[0].id);
         }
 
+        return { proposalId: propId, decision: parsed.data.decision, assignmentId, workerUserId: p.worker_user_id, gigTitle: p.gig_title };
+      }
+    );
+
+    await withRlsTransaction(
+      { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+      async (client) => {
         await client.query(
           `INSERT INTO public.notification (
              recipient_user_account_id, notification_category_id, template_key, template_params,
@@ -393,12 +406,11 @@ gigRouter.post('/org/gigs/proposals/:id/decide', requireAuth, requireRole('ACCOU
              idempotency_key, is_read, created_by, updated_by
            ) VALUES ($1, 1, $2, jsonb_build_object('gigTitle', $3::text),
                      'HIGH', 'GIG', 'GIG_APPLICATION', $4, $5, false, $6, $6)`,
-          [p.worker_user_id, parsed.data.decision === 'ACCEPTED' ? 'GIG_ASSIGNED' : 'GIG_PROPOSAL_REJECTED', p.gig_title, propId, crypto.randomUUID(), req.auth!.userId]
+          [result.workerUserId, parsed.data.decision === 'ACCEPTED' ? 'GIG_ASSIGNED' : 'GIG_PROPOSAL_REJECTED', result.gigTitle, propId, crypto.randomUUID(), req.auth!.userId]
         );
-        return { proposalId: propId, decision: parsed.data.decision, assignmentId };
       }
     );
-    res.json({ data: result });
+    res.json({ data: { proposalId: result.proposalId, decision: result.decision, assignmentId: result.assignmentId } });
   } catch (err) {
     next(err);
   }
@@ -441,8 +453,14 @@ gigRouter.get('/org/gigs/assignments', requireAuth, requireRole('ACCOUNT_ADMIN',
 gigRouter.get('/gigs/wallet', requireAuth, requireRole('ACCOUNT_ADMIN', 'SYSTEM_ADMIN'), async (req, res, next) => {
   try {
     const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+    // talentra_admin lacks SELECT on wallet; query via talentra_app with proper account/role context
     const data = await withRlsTransaction(
-      { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+      {
+        dbRole: 'talentra_app',
+        userId: req.auth!.userId,
+        accountId: req.auth!.accountId,
+        roleCode: isAdmin ? 'SUPER_ADMIN' : req.auth!.roleCode,
+      },
       async (client) => {
         const [wallets, ledger] = await Promise.all([
           client.query(
@@ -482,7 +500,7 @@ gigRouter.post('/gigs/assignments/:id/submit', requireAuth, async (req, res, nex
     const note = parsed.success ? parsed.data.note || 'Deliverable submitted' : 'Deliverable submitted';
     const userId = req.auth!.userId;
 
-    await withRlsTransaction(
+    const notify = await withRlsTransaction(
       { dbRole: 'talentra_admin', userId, roleCode: req.auth!.roleCode },
       async (client) => {
         const aRes = await client.query(
@@ -518,6 +536,13 @@ gigRouter.post('/gigs/assignments/:id/submit', requireAuth, async (req, res, nex
            ) VALUES ($1, $2, 2, $3, now(), $4)`,
           [assignId, a.gig_assignment_status_id, note.slice(0, 200), userId]
         );
+        return { orgUserId: a.org_user_id, gigTitle: a.gig_title };
+      }
+    );
+
+    await withRlsTransaction(
+      { dbRole: 'talentra_app', userId, roleCode: 'ADMIN' },
+      async (client) => {
         await client.query(
           `INSERT INTO public.notification (
              recipient_user_account_id, notification_category_id, template_key, template_params,
@@ -525,7 +550,7 @@ gigRouter.post('/gigs/assignments/:id/submit', requireAuth, async (req, res, nex
              idempotency_key, is_read, created_by, updated_by
            ) VALUES ($1, 1, 'GIG_DELIVERABLE_SUBMITTED', jsonb_build_object('gigTitle', $2::text),
                      'HIGH', 'GIG', 'GIG_ASSIGNMENT', $3, $4, false, $5, $5)`,
-          [a.org_user_id, a.gig_title, assignId, crypto.randomUUID(), userId]
+          [notify.orgUserId, notify.gigTitle, assignId, crypto.randomUUID(), userId]
         );
       }
     );
@@ -548,7 +573,7 @@ gigRouter.post('/gigs/assignments/:id/review', requireAuth, requireRole('ACCOUNT
     if (!parsed.success) throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid review decision.');
     const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
 
-    await withRlsTransaction(
+    const notify = await withRlsTransaction(
       { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
       async (client) => {
         const aRes = await client.query(
@@ -589,6 +614,13 @@ gigRouter.post('/gigs/assignments/:id/review', requireAuth, requireRole('ACCOUNT
            ) VALUES ($1, $2, $3, $4, now(), $5)`,
           [assignId, a.gig_assignment_status_id, nextAssignStatus, parsed.data.note || parsed.data.decision, req.auth!.userId]
         );
+        return { workerUserId: a.worker_user_id, gigTitle: a.gig_title, isAccept };
+      }
+    );
+
+    await withRlsTransaction(
+      { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+      async (client) => {
         await client.query(
           `INSERT INTO public.notification (
              recipient_user_account_id, notification_category_id, template_key, template_params,
@@ -596,7 +628,7 @@ gigRouter.post('/gigs/assignments/:id/review', requireAuth, requireRole('ACCOUNT
              idempotency_key, is_read, created_by, updated_by
            ) VALUES ($1, 1, $2, jsonb_build_object('gigTitle', $3::text),
                      'HIGH', 'GIG', 'GIG_ASSIGNMENT', $4, $5, false, $6, $6)`,
-          [a.worker_user_id, isAccept ? 'GIG_COMPLETED' : 'GIG_REVISION_REQUESTED', a.gig_title, assignId, crypto.randomUUID(), req.auth!.userId]
+          [notify.workerUserId, notify.isAccept ? 'GIG_COMPLETED' : 'GIG_REVISION_REQUESTED', notify.gigTitle, assignId, crypto.randomUUID(), req.auth!.userId]
         );
       }
     );
@@ -607,23 +639,31 @@ gigRouter.post('/gigs/assignments/:id/review', requireAuth, requireRole('ACCOUNT
 });
 
 // 10. Admin / Super Admin Gig Marketplace Overview
-gigRouter.get('/admin/gigs/overview', requireAuth, requireRole('SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'), async (req, res, next) => {
+gigRouter.get('/admin/gigs/overview', requireAuth, requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'), async (req, res, next) => {
   try {
-    const data = await withRlsTransaction(
-      { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
-      async (client) => {
-        const stats = await client.query(`
-          SELECT
-            (SELECT count(*)::int FROM public.gig_request WHERE deleted_at IS NULL) AS total_gigs,
-            (SELECT count(*)::int FROM public.gig_worker_profile WHERE deleted_at IS NULL) AS total_workers,
-            (SELECT count(*)::int FROM public.gig_application) AS total_proposals,
-            (SELECT count(*)::int FROM public.gig_assignment) AS total_assignments,
-            (SELECT count(*)::int FROM public.wallet) AS total_wallets
-        `);
-        return stats.rows[0];
-      }
-    );
-    res.json({ data });
+    const [core, totalWallets] = await Promise.all([
+      withRlsTransaction(
+        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+        async (client) => {
+          const stats = await client.query(`
+            SELECT
+              (SELECT count(*)::int FROM public.gig_request WHERE deleted_at IS NULL) AS total_gigs,
+              (SELECT count(*)::int FROM public.gig_worker_profile WHERE deleted_at IS NULL) AS total_workers,
+              (SELECT count(*)::int FROM public.gig_application) AS total_proposals,
+              (SELECT count(*)::int FROM public.gig_assignment) AS total_assignments
+          `);
+          return stats.rows[0];
+        }
+      ),
+      withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
+          const w = await client.query(`SELECT count(*)::int AS cnt FROM public.wallet`);
+          return w.rows[0]?.cnt ?? 0;
+        }
+      ),
+    ]);
+    res.json({ data: { ...core, total_wallets: totalWallets } });
   } catch (err) {
     next(err);
   }

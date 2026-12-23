@@ -131,25 +131,34 @@ dashboardRouter.get(
 dashboardRouter.get(
   '/dashboards/admin',
   requireAuth,
-  requireRole('SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
   requirePermission('ORG_READ'),
   async (req, res, next) => {
     try {
-      const data = await withRlsTransaction(
-        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
-        async (client) => {
-          const resQ = await client.query(`
-            SELECT
-              (SELECT count(*) FROM public.user_account WHERE deleted_at IS NULL AND account_status_id = 1) AS active_users,
-              (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND verification_status_id = 2) AS pending_approvals,
-              (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND verification_status_id = 1) AS verified_orgs,
-              (SELECT count(*) FROM public.job_requirement WHERE deleted_at IS NULL AND job_status_id = 1) AS open_jobs,
-              (SELECT count(*) FROM public.support_ticket WHERE deleted_at IS NULL) AS support_tickets
-          `);
-          return { kpis: resQ.rows[0] };
-        }
-      );
-      res.json({ data });
+      const [coreKpis, ticketCnt] = await Promise.all([
+        withRlsTransaction(
+          { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+          async (client) => {
+            const resQ = await client.query(`
+              SELECT
+                (SELECT count(*) FROM public.user_account WHERE deleted_at IS NULL AND account_status_id = 1) AS active_users,
+                (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND verification_status_id = 2) AS pending_approvals,
+                (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND verification_status_id = 1) AS verified_orgs,
+                (SELECT count(*) FROM public.job_requirement WHERE deleted_at IS NULL AND job_status_id = 1) AS open_jobs
+            `);
+            return resQ.rows[0];
+          }
+        ),
+        // talentra_admin lacks SELECT on support_ticket; query via talentra_app
+        withRlsTransaction(
+          { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+          async (client) => {
+            const tQ = await client.query(`SELECT count(*)::int AS cnt FROM public.support_ticket`);
+            return tQ.rows[0]?.cnt ?? 0;
+          }
+        ),
+      ]);
+      res.json({ data: { kpis: { ...coreKpis, support_tickets: ticketCnt } } });
     } catch (err) {
       next(err);
     }
@@ -403,15 +412,16 @@ dashboardRouter.get(
 dashboardRouter.get(
   '/dashboards/recruiter',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'EMPLOYER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const userId = req.auth!.userId;
       const data = await withRlsTransaction(
         {
-          dbRole: 'talentra_app',
+          dbRole: 'talentra_admin',
           userId,
           accountId: req.auth!.accountId,
+          organisationId: req.auth!.organisationId,
           roleCode: req.auth!.roleCode,
         },
         async (client) => {
@@ -438,6 +448,146 @@ dashboardRouter.get(
             ),
           ]);
           return { kpis: kpis.rows[0], pipeline: pipeline.rows };
+        }
+      );
+      res.json({ data });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// 5b. EMPLOYER — org-scoped hiring lead dashboard with consultant-open toggle
+dashboardRouter.get(
+  '/dashboards/employer',
+  requireAuth,
+  requireRole('EMPLOYER', 'HIRING_MANAGER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const orgId = req.auth!.organisationId;
+      const accountId = req.auth!.accountId;
+      const isGlobal = req.auth!.roleCode === 'SYSTEM_ADMIN';
+      const data = await withRlsTransaction(
+        {
+          dbRole: 'talentra_admin',
+          userId: req.auth!.userId,
+          accountId,
+          organisationId: orgId,
+          roleCode: req.auth!.roleCode,
+        },
+        async (client) => {
+          const [orgRes, kpiRes, jobsRes] = await Promise.all([
+            client.query(
+              `SELECT o.id, o.account_id, COALESCE(o.display_name, o.organisation_name) AS name
+               FROM public.organisation o
+               WHERE o.deleted_at IS NULL
+                 AND ($1::boolean OR ($2::bigint IS NOT NULL AND o.id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))
+               ORDER BY o.id ASC LIMIT 1`,
+              [isGlobal, orgId, accountId]
+            ),
+            client.query(
+              `SELECT
+                 (SELECT count(*)::int FROM public.job_requirement jr JOIN public.organisation o ON o.id = jr.organisation_id
+                  WHERE jr.deleted_at IS NULL AND jr.job_status_id = 1
+                    AND ($1::boolean OR ($2::bigint IS NOT NULL AND jr.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))) AS open_jobs,
+                 (SELECT count(*)::int FROM public.job_requirement jr JOIN public.organisation o ON o.id = jr.organisation_id
+                  WHERE jr.deleted_at IS NULL AND jr.is_open_to_consultants = true
+                    AND ($1::boolean OR ($2::bigint IS NOT NULL AND jr.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))) AS consultant_open_jobs,
+                 (SELECT count(*)::int FROM public.job_application ja JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id JOIN public.organisation o ON o.id = jr.organisation_id
+                  WHERE ja.deleted_at IS NULL
+                    AND ($1::boolean OR ($2::bigint IS NOT NULL AND jr.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))) AS total_applications,
+                 (SELECT count(*)::int FROM public.job_application ja JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id JOIN public.organisation o ON o.id = jr.organisation_id
+                  WHERE ja.deleted_at IS NULL AND ja.application_status_id = 2
+                    AND ($1::boolean OR ($2::bigint IS NOT NULL AND jr.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))) AS shortlisted,
+                 (SELECT count(*)::int FROM public.application_interview ai JOIN public.job_application ja ON ja.id = ai.job_application_id JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id JOIN public.organisation o ON o.id = jr.organisation_id
+                  WHERE ai.deleted_at IS NULL
+                    AND ($1::boolean OR ($2::bigint IS NOT NULL AND jr.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))) AS interviews,
+                 (SELECT count(*)::int FROM public.organisation_recruiter orec JOIN public.organisation o ON o.id = orec.organisation_id
+                  WHERE orec.revoked_at IS NULL
+                    AND ($1::boolean OR ($2::bigint IS NOT NULL AND orec.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))) AS active_recruiters`,
+              [isGlobal, orgId, accountId]
+            ),
+            client.query(
+              `SELECT jr.id, jr.reference_code, jr.title, js.code AS job_status,
+                      jr.is_open_to_consultants, jr.published_at,
+                      (SELECT count(*)::int FROM public.job_application ja WHERE ja.job_requirement_id = jr.id AND ja.deleted_at IS NULL) AS applications_count
+               FROM public.job_requirement jr
+               JOIN public.organisation o ON o.id = jr.organisation_id
+               JOIN public.job_status js ON js.id = jr.job_status_id
+               WHERE jr.deleted_at IS NULL
+                 AND ($1::boolean OR ($2::bigint IS NOT NULL AND jr.organisation_id = $2) OR ($3::bigint IS NOT NULL AND o.account_id = $3))
+               ORDER BY jr.id DESC LIMIT 15`,
+              [isGlobal, orgId, accountId]
+            ),
+          ]);
+          return {
+            organisation: orgRes.rows[0] || null,
+            kpis: kpiRes.rows[0],
+            jobs: jobsRes.rows,
+          };
+        }
+      );
+      res.json({ data });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// 5c. PLACEMENT_OFFICER (TPO) — read-only campus cohort & drive dashboard
+dashboardRouter.get(
+  '/dashboards/tpo',
+  requireAuth,
+  requireRole('PLACEMENT_OFFICER', 'SYSTEM_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const orgId = req.auth!.organisationId;
+      const data = await withRlsTransaction(
+        {
+          dbRole: 'talentra_admin',
+          userId: req.auth!.userId,
+          accountId: req.auth!.accountId,
+          organisationId: orgId,
+          roleCode: req.auth!.roleCode,
+        },
+        async (client) => {
+          const [orgRes, statsRes, drivesRes, skillsRes] = await Promise.all([
+            client.query(
+              `SELECT id, COALESCE(display_name, organisation_name) AS name FROM public.organisation WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+              [orgId || 0]
+            ),
+            client.query(`
+              SELECT
+                (SELECT count(*)::int FROM public.job_requirement WHERE deleted_at IS NULL AND job_status_id = 1) AS active_drives,
+                (SELECT count(*)::int FROM public.organisation WHERE deleted_at IS NULL AND verification_status_id = 1) AS partner_organisations,
+                (SELECT count(*)::int FROM public.candidate_profile WHERE deleted_at IS NULL AND is_open_to_work = true) AS open_to_work_candidates,
+                (SELECT count(*)::int FROM public.application_offer WHERE deleted_at IS NULL) AS total_offers
+            `),
+            client.query(
+              `SELECT jr.id, jr.reference_code, jr.title, COALESCE(o.display_name, o.organisation_name) AS org_name,
+                      jr.min_salary, jr.max_salary, jr.published_at, js.code AS job_status
+               FROM public.job_requirement jr
+               JOIN public.organisation o ON o.id = jr.organisation_id
+               JOIN public.job_status js ON js.id = jr.job_status_id
+               WHERE jr.deleted_at IS NULL AND jr.job_status_id = 1
+               ORDER BY jr.published_at DESC NULLS LAST, jr.id DESC
+               LIMIT 12`
+            ),
+            client.query(
+              `SELECT s.name AS skill_name, count(*)::int AS demand_count
+               FROM public.job_requirement_skill jrs
+               JOIN public.skill s ON s.id = jrs.skill_id
+               GROUP BY s.id, s.name
+               ORDER BY demand_count DESC
+               LIMIT 8`
+            ),
+          ]);
+          return {
+            institution: orgRes.rows[0] || { id: orgId, name: 'Campus Placement Cell' },
+            kpis: statsRes.rows[0],
+            campusDrives: drivesRes.rows,
+            topSkills: skillsRes.rows,
+          };
         }
       );
       res.json({ data });

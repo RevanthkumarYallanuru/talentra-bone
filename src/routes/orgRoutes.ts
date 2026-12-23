@@ -143,11 +143,12 @@ orgRouter.get(
   '/organisations',
   requireAuth,
   requirePermission('ORG_READ'),
-  requireRole('SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
   async (req, res, next) => {
     try {
-      const typeFilter = typeof req.query.type === 'string' ? req.query.type.toUpperCase() : null;
-      const verFilter = typeof req.query.verification === 'string' ? req.query.verification.toUpperCase() : null;
+      const typeFilter = typeof req.query.type === 'string' && req.query.type ? req.query.type.toUpperCase() : null;
+      const verFilter = typeof req.query.verification === 'string' && req.query.verification ? req.query.verification.toUpperCase() : null;
+      const statusFilter = typeof req.query.status === 'string' && req.query.status ? req.query.status.toUpperCase() : null;
       const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
       const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 50);
       const page = Math.max(Number(req.query.page || 1), 1);
@@ -167,7 +168,33 @@ orgRouter.get(
                   os.code AS organisation_status,
                   vs.code AS verification_status,
                   o.website_url,
-                  o.created_at
+                  o.created_at,
+                  vrm.identifier_masked AS registration_masked,
+                  ov.decision_note AS last_decision_note,
+                  ov.decided_at AS last_decided_at
+               FROM public.organisation o
+               JOIN public.organisation_type ot ON ot.id = o.organisation_type_id
+               JOIN public.organisation_status os ON os.id = o.organisation_status_id
+               JOIN public.verification_status vs ON vs.id = o.verification_status_id
+               LEFT JOIN LATERAL (
+                 SELECT identifier_masked FROM public.v_organisation_registration_masked
+                 WHERE organisation_id = o.id ORDER BY id DESC LIMIT 1
+               ) vrm ON true
+               LEFT JOIN LATERAL (
+                 SELECT decision_note, decided_at FROM public.organisation_verification
+                 WHERE organisation_id = o.id ORDER BY id DESC LIMIT 1
+               ) ov ON true
+               WHERE o.deleted_at IS NULL
+                 AND ($1::text IS NULL OR ot.code = $1)
+                 AND ($2::text IS NULL OR vs.code = $2)
+                 AND ($3::text IS NULL OR os.code = $3)
+                 AND ($4 = '' OR o.organisation_name ILIKE '%' || $4 || '%' OR COALESCE(o.display_name, '') ILIKE '%' || $4 || '%')
+               ORDER BY (vs.code = 'PENDING') DESC, o.created_at DESC, o.id DESC
+               LIMIT $5 OFFSET $6`,
+              [typeFilter, verFilter, statusFilter, search, limit, offset]
+            ),
+            client.query(
+              `SELECT count(*)::bigint AS total
                FROM public.organisation o
                JOIN public.organisation_type ot ON ot.id = o.organisation_type_id
                JOIN public.organisation_status os ON os.id = o.organisation_status_id
@@ -175,21 +202,9 @@ orgRouter.get(
                WHERE o.deleted_at IS NULL
                  AND ($1::text IS NULL OR ot.code = $1)
                  AND ($2::text IS NULL OR vs.code = $2)
-                 AND ($3 = '' OR o.organisation_name ILIKE '%' || $3 || '%')
-               ORDER BY o.created_at DESC, o.id DESC
-               LIMIT $4 OFFSET $5`,
-              [typeFilter, verFilter, search, limit, offset]
-            ),
-            client.query(
-              `SELECT count(*)::bigint AS total
-               FROM public.organisation o
-               JOIN public.organisation_type ot ON ot.id = o.organisation_type_id
-               JOIN public.verification_status vs ON vs.id = o.verification_status_id
-               WHERE o.deleted_at IS NULL
-                 AND ($1::text IS NULL OR ot.code = $1)
-                 AND ($2::text IS NULL OR vs.code = $2)
-                 AND ($3 = '' OR o.organisation_name ILIKE '%' || $3 || '%')`,
-              [typeFilter, verFilter, search]
+                 AND ($3::text IS NULL OR os.code = $3)
+                 AND ($4 = '' OR o.organisation_name ILIKE '%' || $4 || '%' OR COALESCE(o.display_name, '') ILIKE '%' || $4 || '%')`,
+              [typeFilter, verFilter, statusFilter, search]
             ),
           ]);
           return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
@@ -212,7 +227,7 @@ orgRouter.post(
   '/organisations/:id/verify',
   requireAuth,
   requirePermission('ORG_VERIFY'),
-  requireRole('SYSTEM_ADMIN'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN'),
   async (req, res, next) => {
     try {
       const orgId = Number(req.params.id);
@@ -242,9 +257,19 @@ orgRouter.post(
           );
           if (!upd.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Organisation not found.');
 
+          const decisionNote = parsed.data.decisionNote || 'Reviewed via Verification Queue';
+          await client.query(
+            `INSERT INTO public.organisation_verification (
+               organisation_id, verification_status_id, verification_method_id,
+               reviewed_by_user_account_id, submitted_at, decided_at, decision_note,
+               created_by, updated_by
+             ) VALUES ($1, $2, 1, $3, now(), now(), $4, $3, $3)`,
+            [orgId, vs.rows[0].id, req.auth!.userId, decisionNote]
+          );
+
           await client.query(
             `SELECT public.fn_write_audit_log('UPDATE', 'SUCCESS', 'ORGANISATION', $1, 'ACCOUNT', $2, NULL, jsonb_build_object('verification_status', $3::text, 'note', $4::text), NULL, NULL)`,
-            [orgId, upd.rows[0].account_id, parsed.data.status, parsed.data.decisionNote || 'Reviewed via Super Admin Console']
+            [orgId, upd.rows[0].account_id, parsed.data.status, decisionNote]
           );
           return { organisationId: orgId, status: parsed.data.status };
         }
@@ -263,7 +288,7 @@ const orgStatusSchema = z.object({ statusCode: z.enum(['ACTIVE', 'SUSPENDED', 'I
 orgRouter.patch(
   '/organisations/:id/status',
   requireAuth,
-  requireRole('SYSTEM_ADMIN'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN'),
   requirePermission('ORG_VERIFY'),
   async (req, res, next) => {
     try {
@@ -306,7 +331,7 @@ orgRouter.patch(
 orgRouter.get(
   '/admin/organisations/:id',
   requireAuth,
-  requireRole('SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
   requirePermission('ORG_READ'),
   async (req, res, next) => {
     try {
@@ -360,19 +385,22 @@ orgRouter.get(
   }
 );
 
-// Scoped Organisation Admin: own organisation profile
+// Scoped Organisation Admin / Employer: own organisation profile
 orgRouter.get(
   '/organisation/profile',
   requireAuth,
   requirePermission('ORG_READ'),
   async (req, res, next) => {
     try {
+      const role = req.auth!.roleCode;
+      const isGlobal = ['SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'].includes(role);
       const data = await withRlsTransaction(
         {
-          dbRole: 'talentra_app',
+          dbRole: isGlobal ? 'talentra_admin' : 'talentra_admin',
           userId: req.auth!.userId,
           accountId: req.auth!.accountId,
-          roleCode: req.auth!.roleCode,
+          organisationId: req.auth!.organisationId,
+          roleCode: role,
         },
         async (client) => {
           const orgRes = await client.query(
@@ -385,7 +413,14 @@ orgRouter.get(
              JOIN public.organisation_status os ON os.id = o.organisation_status_id
              JOIN public.verification_status vs ON vs.id = o.verification_status_id
              WHERE o.deleted_at IS NULL
-             LIMIT 10`
+               AND (
+                 $1::boolean
+                 OR ($2::bigint IS NOT NULL AND o.id = $2)
+                 OR ($3::bigint IS NOT NULL AND o.account_id = $3)
+               )
+             ORDER BY o.id ASC
+             LIMIT 10`,
+            [isGlobal, req.auth!.organisationId, req.auth!.accountId]
           );
           return orgRes.rows;
         }
@@ -397,21 +432,23 @@ orgRouter.get(
   }
 );
 
-// Scoped Organisation Admin: list recruiters in own organisation with workload count
+// Scoped Organisation Admin / Employer: list recruiters in own organisation with workload count
 orgRouter.get(
   '/organisation/recruiters',
   requireAuth,
-  requirePermission('RECRUITER_MANAGE'),
-  requireRole('ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('ACCOUNT_ADMIN', 'EMPLOYER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
-      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
+      const role = req.auth!.roleCode;
+      const isAdmin = role === 'SYSTEM_ADMIN';
+      const isOrgScoped = role === 'EMPLOYER' || role === 'HIRING_MANAGER';
       const data = await withRlsTransaction(
         {
           dbRole: 'talentra_admin',
           userId: req.auth!.userId,
           accountId: req.auth!.accountId,
-          roleCode: req.auth!.roleCode,
+          organisationId: req.auth!.organisationId,
+          roleCode: role,
         },
         async (client) => {
           const rows = await client.query(
@@ -434,11 +471,11 @@ orgRouter.get(
              FROM public.organisation_recruiter or2
              JOIN public.organisation o ON o.id = or2.organisation_id
              JOIN public.user_account ua ON ua.id = or2.recruiter_user_account_id
-             WHERE ($1::boolean OR o.account_id = $2)
+             WHERE ($1::boolean OR ($2::bigint IS NOT NULL AND or2.organisation_id = $2) OR ($2::bigint IS NULL AND o.account_id = $3))
                AND or2.revoked_at IS NULL
              ORDER BY or2.valid_from DESC
              LIMIT 100`,
-            [isAdmin, req.auth!.accountId]
+            [isAdmin, isOrgScoped ? req.auth!.organisationId : null, req.auth!.accountId]
           );
           return rows.rows;
         }

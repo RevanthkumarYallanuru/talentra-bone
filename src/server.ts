@@ -15,6 +15,7 @@ import { candidatePortalRouter } from './routes/candidatePortalRoutes.js';
 import { recruiterWorkflowRouter } from './routes/recruiterWorkflowRoutes.js';
 import { operationsRouter } from './routes/operationsRoutes.js';
 import { gigRouter } from './routes/gigRoutes.js';
+import { workflowRouter } from './routes/workflowRoutes.js';
 import { requireAuth, requirePermission, requireRole } from './middleware/authMiddleware.js';
 import { withRlsTransaction } from './config/db.js';
 import { ApiError } from './types/auth.js';
@@ -70,6 +71,9 @@ app.use('/api/v1', operationsRouter);
 
 // Gig Marketplace Module (existing gig_* & wallet_* schema)
 app.use('/api/v1', gigRouter);
+
+// Role-Based Workflows (Seat Allocation, Sourcing/Consultant Invites, Job Offers)
+app.use('/api/v1', workflowRouter);
 
 // Protected RBAC + RLS verification endpoints
 app.get(

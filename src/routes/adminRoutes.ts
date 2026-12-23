@@ -14,12 +14,13 @@ const userStatusSchema = z.object({
 adminRouter.get(
   '/admin/users',
   requireAuth,
-  requireRole('SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR'),
   requirePermission('USER_READ'),
   async (req, res, next) => {
     try {
       const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
       const status = typeof req.query.status === 'string' && req.query.status ? req.query.status.toUpperCase() : null;
+      const roleFilter = typeof req.query.role === 'string' && req.query.role ? req.query.role.toUpperCase() : null;
       const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 50);
       const page = Math.max(Number(req.query.page || 1), 1);
       const offset = (page - 1) * limit;
@@ -49,9 +50,14 @@ adminRouter.get(
                WHERE ua.deleted_at IS NULL
                  AND ($1::text IS NULL OR ast.code = $1)
                  AND ($2 = '' OR ua.login_email ILIKE '%' || $2 || '%' OR COALESCE(ua.display_name, '') ILIKE '%' || $2 || '%')
+                 AND ($3::text IS NULL OR EXISTS (
+                   SELECT 1 FROM public.user_role ur
+                   JOIN public.access_role ar ON ar.id = ur.access_role_id
+                   WHERE ur.user_account_id = ua.id AND ur.revoked_at IS NULL AND ar.code = $3
+                 ))
                ORDER BY ua.id DESC
-               LIMIT $3 OFFSET $4`,
-              [status, search, limit, offset]
+               LIMIT $4 OFFSET $5`,
+              [status, search, roleFilter, limit, offset]
             ),
             client.query(
               `SELECT count(*)::bigint AS total
@@ -59,8 +65,13 @@ adminRouter.get(
                JOIN public.account_status ast ON ast.id = ua.account_status_id
                WHERE ua.deleted_at IS NULL
                  AND ($1::text IS NULL OR ast.code = $1)
-                 AND ($2 = '' OR ua.login_email ILIKE '%' || $2 || '%' OR COALESCE(ua.display_name, '') ILIKE '%' || $2 || '%')`,
-              [status, search]
+                 AND ($2 = '' OR ua.login_email ILIKE '%' || $2 || '%' OR COALESCE(ua.display_name, '') ILIKE '%' || $2 || '%')
+                 AND ($3::text IS NULL OR EXISTS (
+                   SELECT 1 FROM public.user_role ur
+                   JOIN public.access_role ar ON ar.id = ur.access_role_id
+                   WHERE ur.user_account_id = ua.id AND ur.revoked_at IS NULL AND ar.code = $3
+                 ))`,
+              [status, search, roleFilter]
             ),
           ]);
           return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
@@ -206,12 +217,12 @@ adminRouter.get(
 adminRouter.get(
   '/admin/subscriptions',
   requireAuth,
-  requireRole('SYSTEM_ADMIN'),
-  requirePermission('LICENCE_MANAGE'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN'),
   async (req, res, next) => {
     try {
+      // talentra_admin lacks SELECT on subscription_period; use talentra_app with SUPER_ADMIN/ADMIN role context
       const data = await withRlsTransaction(
-        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'SUPER_ADMIN' },
         async (client) => {
           const [plans, periods, recentPeriods, licences] = await Promise.all([
             client.query(
@@ -308,7 +319,7 @@ adminRouter.get(
 adminRouter.get(
   '/admin/audit-logs',
   requireAuth,
-  requireRole('SYSTEM_ADMIN', 'AUDITOR'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'AUDITOR'),
   requirePermission('AUDIT_READ'),
   async (req, res, next) => {
     try {

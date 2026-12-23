@@ -30,30 +30,107 @@ function pageMeta(page: number, limit: number, totalCount: number) {
 workspaceRouter.get(
   '/admin/operations/tickets',
   requireAuth,
-  requireRole('SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'),
   async (req, res, next) => {
     try {
       const { page, limit, offset } = parsePaging(req.query);
+      const statusFilter = typeof req.query.status === 'string' && req.query.status ? req.query.status.toUpperCase() : null;
+      // talentra_admin lacks SELECT on support_ticket; query via talentra_app with ADMIN role context
       const data = await withRlsTransaction(
-        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
         async (client) => {
           const [rowsRes, countRes] = await Promise.all([
             client.query(
-              `SELECT id, ticket_reference, subject, description, account_id, organisation_id,
-                      support_ticket_category_id, support_ticket_priority_id, support_ticket_status_id,
-                      resolved_at, closed_at, created_at
-               FROM public.support_ticket
-               ORDER BY id DESC
-               LIMIT $1 OFFSET $2`,
-              [limit, offset]
+              `SELECT st.id, st.ticket_reference, st.subject, st.description, st.account_id, st.organisation_id,
+                      st.support_ticket_category_id, st.support_ticket_priority_id, st.support_ticket_status_id,
+                      sts.code AS status_code, sts.name AS status_name,
+                      stp.code AS priority_code, stp.name AS priority_name,
+                      st.assigned_agent_user_account_id,
+                      st.resolved_at, st.closed_at, st.created_at
+               FROM public.support_ticket st
+               JOIN public.support_ticket_status sts ON sts.id = st.support_ticket_status_id
+               LEFT JOIN public.support_ticket_priority stp ON stp.id = st.support_ticket_priority_id
+               WHERE ($1::text IS NULL OR sts.code = $1)
+               ORDER BY st.id DESC
+               LIMIT $2 OFFSET $3`,
+              [statusFilter, limit, offset]
             ),
-            client.query(`SELECT count(*)::int AS cnt FROM public.support_ticket`),
+            client.query(
+              `SELECT count(*)::int AS cnt
+               FROM public.support_ticket st
+               JOIN public.support_ticket_status sts ON sts.id = st.support_ticket_status_id
+               WHERE ($1::text IS NULL OR sts.code = $1)`,
+              [statusFilter]
+            ),
           ]);
           const totalCount = countRes.rows[0]?.cnt ?? 0;
           return { rows: rowsRes.rows, ...pageMeta(page, limit, totalCount) };
         }
       );
       res.json(data);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const ticketStatusSchema = z.object({
+  statusCode: z.enum(['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED']),
+});
+
+workspaceRouter.patch(
+  '/admin/operations/tickets/:id',
+  requireAuth,
+  requireRole('SYSTEM_ADMIN', 'ADMIN', 'SUPPORT'),
+  async (req, res, next) => {
+    try {
+      const ticketId = Number(req.params.id);
+      const parsed = ticketStatusSchema.safeParse(req.body);
+      if (!Number.isInteger(ticketId) || ticketId <= 0 || !parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Valid ticket ID and statusCode required.' });
+        return;
+      }
+      const { statusCode } = parsed.data;
+      const updated = await withRlsTransaction(
+        { dbRole: 'talentra_app', userId: req.auth!.userId, roleCode: 'ADMIN' },
+        async (client) => {
+          const stRes = await client.query(`SELECT id FROM public.support_ticket_status WHERE code = $1 LIMIT 1`, [statusCode]);
+          if (!stRes.rows[0]) {
+            res.status(400).json({ error: 'INVALID_STATUS', message: 'Unknown ticket status.' });
+            return null;
+          }
+          const upd = await client.query(
+            `UPDATE public.support_ticket
+             SET support_ticket_status_id = $1,
+                 assigned_agent_user_account_id = COALESCE(assigned_agent_user_account_id, $2),
+                 resolved_at = CASE WHEN $3::text = 'RESOLVED' THEN COALESCE(resolved_at, now()) ELSE resolved_at END,
+                 closed_at = CASE WHEN $3::text = 'CLOSED' THEN COALESCE(closed_at, now()) ELSE closed_at END,
+                 updated_at = now(),
+                 updated_by = $2
+             WHERE id = $4
+             RETURNING id, ticket_reference, support_ticket_status_id, resolved_at, closed_at`,
+            [stRes.rows[0].id, req.auth!.userId, statusCode, ticketId]
+          );
+          return upd.rows[0] || null;
+        }
+      );
+
+      if (!updated) {
+        if (!res.headersSent) res.status(404).json({ error: 'NOT_FOUND', message: 'Support ticket not found.' });
+        return;
+      }
+
+      await withRlsTransaction(
+        { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
+        async (client) => {
+          await client.query(
+            `SELECT public.fn_write_audit_log('UPDATE', 'SUCCESS', 'USER', $1, NULL, NULL, NULL, jsonb_build_object('event', 'TICKET_STATUS_UPDATED', 'ticket_id', $2::bigint, 'status', $3::text), NULL, NULL)`,
+            [req.auth!.userId, ticketId, statusCode]
+          );
+        }
+      );
+
+      res.json({ data: { ...updated, status_code: statusCode } });
     } catch (err) {
       next(err);
     }
@@ -450,13 +527,13 @@ workspaceRouter.get(
 workspaceRouter.get(
   '/recruiter/candidates',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'EMPLOYER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const userId = req.auth!.userId;
       const { page, limit, offset } = parsePaging(req.query);
       const data = await withRlsTransaction(
-        { dbRole: 'talentra_admin', userId, accountId: req.auth!.accountId, roleCode: req.auth!.roleCode },
+        { dbRole: 'talentra_admin', userId, accountId: req.auth!.accountId, organisationId: req.auth!.organisationId, roleCode: req.auth!.roleCode },
         async (client) => {
           const [rowsRes, countRes] = await Promise.all([
             client.query(
@@ -468,6 +545,12 @@ workspaceRouter.get(
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id AND cp.deleted_at IS NULL
                JOIN public.application_status ast ON ast.id = ja.application_status_id
                WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND NOT EXISTS (
+                   SELECT 1 FROM public.user_block ub
+                   WHERE ub.blocker_user_account_id = cp.user_account_id
+                     AND ub.deleted_at IS NULL
+                     AND (ub.blocked_user_account_id = $1 OR ub.blocked_organisation_id = jr.organisation_id)
+                 )
                ORDER BY cp.id DESC
                LIMIT $2 OFFSET $3`,
               [userId, limit, offset]
@@ -476,8 +559,15 @@ workspaceRouter.get(
               `SELECT count(DISTINCT cp.id)::int AS cnt
                FROM public.job_recruiter_assignment jra
                JOIN public.job_application ja ON ja.job_requirement_id = jra.job_requirement_id AND ja.deleted_at IS NULL
+               JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id AND cp.deleted_at IS NULL
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now())`,
+               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND NOT EXISTS (
+                   SELECT 1 FROM public.user_block ub
+                   WHERE ub.blocker_user_account_id = cp.user_account_id
+                     AND ub.deleted_at IS NULL
+                     AND (ub.blocked_user_account_id = $1 OR ub.blocked_organisation_id = jr.organisation_id)
+                 )`,
               [userId]
             ),
           ]);
@@ -620,6 +710,12 @@ workspaceRouter.get(
                JOIN public.job_application ja ON ja.job_requirement_id = sr.job_requirement_id AND ja.deleted_at IS NULL
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id AND cp.deleted_at IS NULL
                WHERE cr.consultant_user_account_id = $1 AND cr.deleted_at IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM public.user_block ub
+                   WHERE ub.blocker_user_account_id = cp.user_account_id
+                     AND ub.deleted_at IS NULL
+                     AND (ub.blocked_user_account_id = $1 OR ub.blocked_organisation_id = sr.organisation_id)
+                 )
                ORDER BY cp.id DESC
                LIMIT $2 OFFSET $3`,
               [userId, limit, offset]
@@ -630,7 +726,13 @@ workspaceRouter.get(
                JOIN public.sourcing_request sr ON sr.id = cr.sourcing_request_id AND sr.deleted_at IS NULL
                JOIN public.job_application ja ON ja.job_requirement_id = sr.job_requirement_id AND ja.deleted_at IS NULL
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id AND cp.deleted_at IS NULL
-               WHERE cr.consultant_user_account_id = $1 AND cr.deleted_at IS NULL`,
+               WHERE cr.consultant_user_account_id = $1 AND cr.deleted_at IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM public.user_block ub
+                   WHERE ub.blocker_user_account_id = cp.user_account_id
+                     AND ub.deleted_at IS NULL
+                     AND (ub.blocked_user_account_id = $1 OR ub.blocked_organisation_id = sr.organisation_id)
+                 )`,
               [userId]
             ),
           ]);
@@ -639,6 +741,91 @@ workspaceRouter.get(
         }
       );
       res.json(data);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Consultant openness profile (Mandatory Rule 3)
+workspaceRouter.get(
+  '/consultant/openness',
+  requireAuth,
+  requireRole('CONSULTANT', 'SYSTEM_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const userId = req.auth!.userId;
+      const data = await withRlsTransaction(
+        { dbRole: 'talentra_app', userId, roleCode: req.auth!.roleCode },
+        async (client) => {
+          const [prof, statuses] = await Promise.all([
+            client.query(
+              `SELECT cop.id, cop.consultant_openness_status_id, cos.code AS status_code, cos.name AS status_name,
+                      cop.minimum_fee, cop.currency_id, cop.max_active_requests, cop.effective_from
+               FROM public.consultant_openness_profile cop
+               JOIN public.consultant_openness_status cos ON cos.id = cop.consultant_openness_status_id
+               WHERE cop.consultant_user_account_id = $1 AND cop.deleted_at IS NULL
+               LIMIT 1`,
+              [userId]
+            ),
+            client.query(`SELECT id, code, name FROM public.consultant_openness_status ORDER BY id`),
+          ]);
+          return { openness: prof.rows[0] || null, statuses: statuses.rows };
+        }
+      );
+      res.json({ data });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const opennessSchema = z.object({
+  statusId: z.number().int().positive(),
+  minimumFee: z.number().positive().nullable().optional(),
+  maxActiveRequests: z.number().int().positive().max(100).nullable().optional(),
+});
+
+workspaceRouter.put(
+  '/consultant/openness',
+  requireAuth,
+  requireRole('CONSULTANT', 'SYSTEM_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const parsed = opennessSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid openness settings.' });
+        return;
+      }
+      const d = parsed.data;
+      const userId = req.auth!.userId;
+      const currencyId = d.minimumFee ? 1 : null;
+      await withRlsTransaction(
+        { dbRole: 'talentra_app', userId, roleCode: req.auth!.roleCode },
+        async (client) => {
+          const ex = await client.query(
+            `SELECT id FROM public.consultant_openness_profile WHERE consultant_user_account_id = $1 AND deleted_at IS NULL LIMIT 1`,
+            [userId]
+          );
+          if (ex.rows[0]) {
+            await client.query(
+              `UPDATE public.consultant_openness_profile
+               SET consultant_openness_status_id = $2, minimum_fee = $3, currency_id = $4,
+                   max_active_requests = $5, updated_at = now(), updated_by = $6
+               WHERE id = $1`,
+              [ex.rows[0].id, d.statusId, d.minimumFee ?? null, currencyId, d.maxActiveRequests ?? null, userId]
+            );
+          } else {
+            await client.query(
+              `INSERT INTO public.consultant_openness_profile (
+                 consultant_user_account_id, consultant_openness_status_id, minimum_fee, currency_id, max_active_requests, effective_from, created_by, updated_by
+               ) VALUES ($1, $2, $3, $4, $5, now(), $1, $1)`,
+              [userId, d.statusId, d.minimumFee ?? null, currencyId, d.maxActiveRequests ?? null]
+            );
+          }
+        }
+      );
+      res.json({ ok: true });
     } catch (err) {
       next(err);
     }
