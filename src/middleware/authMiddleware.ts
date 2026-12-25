@@ -20,6 +20,31 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
       return next(new ApiError(401, 'SESSION_INVALID', 'Session is invalid or expired.'));
     }
 
+    // Strictly validate optional client role/scope headers against user's verified RoleAssignments.
+    // Account scope and Organisation scope remain strictly distinct and non-interchangeable.
+    const reqRole = typeof req.headers['x-active-role'] === 'string' ? req.headers['x-active-role'].trim().toUpperCase() : null;
+    const reqOrgId = typeof req.headers['x-organisation-id'] === 'string' && Number.isInteger(Number(req.headers['x-organisation-id']))
+      ? Number(req.headers['x-organisation-id'])
+      : null;
+    const reqAccId = typeof req.headers['x-account-id'] === 'string' && Number.isInteger(Number(req.headers['x-account-id']))
+      ? Number(req.headers['x-account-id'])
+      : null;
+
+    if (reqRole || reqOrgId || reqAccId) {
+      const matched = auth.roles.find((r) => {
+        if (reqRole && r.roleCode !== reqRole) return false;
+        if (reqOrgId && r.organisationId !== reqOrgId) return false;
+        if (reqAccId && r.accountId !== reqAccId) return false;
+        return true;
+      });
+      if (matched) {
+        auth.roleCode = matched.roleCode;
+        auth.accountId = matched.accountId;
+        auth.organisationId = matched.organisationId;
+        auth.organisationType = matched.organisationType ?? null;
+      }
+    }
+
     req.auth = auth;
 
     // Enforce forced password change: block everything except change-password & logout

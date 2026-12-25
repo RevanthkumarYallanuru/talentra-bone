@@ -465,9 +465,14 @@ workspaceRouter.get(
                FROM public.job_recruiter_assignment jra
                JOIN public.job_application ja ON ja.job_requirement_id = jra.job_requirement_id AND ja.deleted_at IS NULL
                JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
+               JOIN public.organisation_recruiter orec
+                 ON orec.organisation_id = jr.organisation_id
+                AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id AND cp.deleted_at IS NULL
                JOIN public.application_status ast ON ast.id = ja.application_status_id
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now())
+               WHERE jra.recruiter_user_id = $1 AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $1, jr.organisation_id)
                ORDER BY cp.id DESC
                LIMIT $2 OFFSET $3`,
               [userId, limit, offset]
@@ -476,8 +481,14 @@ workspaceRouter.get(
               `SELECT count(DISTINCT cp.id)::int AS cnt
                FROM public.job_recruiter_assignment jra
                JOIN public.job_application ja ON ja.job_requirement_id = jra.job_requirement_id AND ja.deleted_at IS NULL
+               JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
+               JOIN public.organisation_recruiter orec
+                 ON orec.organisation_id = jr.organisation_id
+                AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id AND cp.deleted_at IS NULL
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now())`,
+               WHERE jra.recruiter_user_id = $1 AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $1, jr.organisation_id)`,
               [userId]
             ),
           ]);

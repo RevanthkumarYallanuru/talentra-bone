@@ -15,6 +15,7 @@ import { candidatePortalRouter } from './routes/candidatePortalRoutes.js';
 import { recruiterWorkflowRouter } from './routes/recruiterWorkflowRoutes.js';
 import { operationsRouter } from './routes/operationsRoutes.js';
 import { gigRouter } from './routes/gigRoutes.js';
+import { accountAndEmployerRouter } from './organisation/index.js';
 import { requireAuth, requirePermission, requireRole } from './middleware/authMiddleware.js';
 import { withRlsTransaction } from './config/db.js';
 import { ApiError } from './types/auth.js';
@@ -71,6 +72,9 @@ app.use('/api/v1', operationsRouter);
 // Gig Marketplace Module (existing gig_* & wallet_* schema)
 app.use('/api/v1', gigRouter);
 
+// Separated Account Admin (account_id), Employer (organisation_id), Consultant Submission & TPO Module
+app.use('/api/v1', accountAndEmployerRouter);
+
 // Protected RBAC + RLS verification endpoints
 app.get(
   '/api/v1/platform/overview',
@@ -87,7 +91,7 @@ app.get(
               (SELECT count(*) FROM public.user_account WHERE deleted_at IS NULL) AS total_users,
               (SELECT count(*) FROM public.candidate_profile WHERE deleted_at IS NULL) AS total_candidates,
               (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id = 1) AS total_organisations,
-              (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id = 3) AS total_consultancies,
+              (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id IN (2, 3)) AS total_consultancies,
               (SELECT count(*) FROM public.job_requirement WHERE deleted_at IS NULL) AS total_jobs,
               (SELECT count(*) FROM public.job_application WHERE deleted_at IS NULL) AS total_applications
           `);
