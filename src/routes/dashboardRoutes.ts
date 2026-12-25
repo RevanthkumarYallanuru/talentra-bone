@@ -56,7 +56,7 @@ dashboardRouter.get(
                 (SELECT count(*) FROM public.user_account WHERE deleted_at IS NULL) AS total_users,
                 (SELECT count(*) FROM public.candidate_profile WHERE deleted_at IS NULL) AS total_candidates,
                 (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id = 1) AS total_organisations,
-                (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id = 3) AS total_consultancies,
+                (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id IN (2, 3)) AS total_consultancies,
                 (SELECT count(*) FROM public.job_requirement WHERE deleted_at IS NULL) AS total_jobs,
                 (SELECT count(*) FROM public.job_application WHERE deleted_at IS NULL) AS total_applications,
                 (SELECT count(*) FROM public.organisation WHERE deleted_at IS NULL AND verification_status_id = 2) AS pending_verifications

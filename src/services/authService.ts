@@ -65,16 +65,40 @@ export async function resolveUserAuth(sessionToken: string): Promise<AuthContext
   const row = res.rows[0];
   if (row.account_status !== 'ACTIVE') return null;
 
-  // Fetch ALL active, non-revoked roles for this user (supports multi-role & multi-org memberships)
+  // Fetch ALL active, non-revoked roles for this user (supports multi-role, account scope & org scope)
   const rolesRes = await pool.query(
-    `SELECT ar.code AS role_code, ur.account_id, ur.organisation_id
+    `SELECT ar.code AS role_code,
+            ur.account_id,
+            a.account_name,
+            ur.organisation_id,
+            COALESCE(o.display_name, o.organisation_name) AS organisation_name,
+            ot.code AS organisation_type,
+            vs.code AS verification_status
      FROM public.user_role ur
      JOIN public.access_role ar ON ar.id = ur.access_role_id AND ar.is_active = true
+     LEFT JOIN public.organisation o ON o.id = ur.organisation_id AND o.deleted_at IS NULL
+     LEFT JOIN public.organisation_type ot ON ot.id = o.organisation_type_id
+     LEFT JOIN public.verification_status vs ON vs.id = o.verification_status_id
+     LEFT JOIN public.account a ON a.id = COALESCE(ur.account_id, o.account_id) AND a.deleted_at IS NULL
      WHERE ur.user_account_id = $1
        AND ur.revoked_at IS NULL
        AND ur.valid_from <= now()
        AND (ur.valid_to IS NULL OR ur.valid_to > now())
-     ORDER BY ur.access_role_id ASC, ur.id ASC`,
+     ORDER BY
+       CASE ar.code
+         WHEN 'SYSTEM_ADMIN' THEN 1
+         WHEN 'SUPPORT' THEN 2
+         WHEN 'AUDITOR' THEN 3
+         WHEN 'ANALYST' THEN 4
+         WHEN 'ACCOUNT_ADMIN' THEN 5
+         WHEN 'HIRING_MANAGER' THEN 6
+         WHEN 'RECRUITER' THEN 7
+         WHEN 'CONSULTANT' THEN 8
+         WHEN 'GIG_WORKER' THEN 9
+         WHEN 'CANDIDATE' THEN 10
+         ELSE 99
+       END ASC,
+       ur.id ASC`,
     [row.user_id]
   );
 
@@ -82,23 +106,32 @@ export async function resolveUserAuth(sessionToken: string): Promise<AuthContext
     ? rolesRes.rows.map((r) => ({
         roleCode: String(r.role_code),
         accountId: r.account_id ? Number(r.account_id) : null,
+        accountName: r.account_name ? String(r.account_name) : null,
         organisationId: r.organisation_id ? Number(r.organisation_id) : null,
+        organisationName: r.organisation_name ? String(r.organisation_name) : null,
+        organisationType: r.organisation_type ? String(r.organisation_type) : null,
+        verificationStatus: r.verification_status ? String(r.verification_status) : null,
       }))
-    : [{ roleCode: 'CANDIDATE', accountId: null, organisationId: null }];
+    : [{
+        roleCode: 'CANDIDATE',
+        accountId: null,
+        accountName: null,
+        organisationId: null,
+        organisationName: null,
+        organisationType: null,
+        verificationStatus: null,
+      }];
 
-  const roleCodes = [...new Set(roles.map((r) => r.roleCode))];
+  const primary = roles[0];
   const permRes = await pool.query(
     `SELECT DISTINCT p.code
      FROM public.role_permission rp
      JOIN public.permission p ON p.id = rp.permission_id AND p.is_active = true
      JOIN public.access_role ar ON ar.id = rp.access_role_id AND ar.is_active = true
      WHERE ar.code = ANY($1::text[]) AND rp.revoked_at IS NULL`,
-    [roleCodes]
+    [[...new Set(roles.map((r) => r.roleCode))]]
   );
 
-  const primary = roles[0];
-  const firstAccountId = roles.find((r) => r.accountId !== null)?.accountId ?? null;
-  const firstOrgId = roles.find((r) => r.organisationId !== null)?.organisationId ?? null;
   const mustChange = Boolean(row.hash_parameters?.must_change_password === true);
 
   return {
@@ -108,8 +141,9 @@ export async function resolveUserAuth(sessionToken: string): Promise<AuthContext
     displayName: row.display_name,
     roleCode: primary.roleCode,
     roles,
-    accountId: firstAccountId,
-    organisationId: firstOrgId,
+    accountId: primary.accountId,
+    organisationId: primary.organisationId,
+    organisationType: primary.organisationType ?? null,
     mustChangePassword: mustChange,
     permissions: permRes.rows.map((r) => r.code),
   };

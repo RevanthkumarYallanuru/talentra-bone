@@ -17,6 +17,8 @@ export interface RlsContext {
   dbRole: 'talentra_admin' | 'talentra_app' | 'talentra_analytics' | 'talentra_auditor' | 'talentra_bi_reader';
   userId?: number | null;
   accountId?: number | null;
+  organisationId?: number | null;
+  organisationType?: string | null;
   roleCode?: string | null;
 }
 
@@ -40,8 +42,22 @@ export async function withRlsTransaction<T>(
     await client.query(`SELECT set_config('app.current_account_id', $1, true)`, [
       ctx.accountId ? String(ctx.accountId) : '',
     ]);
+    await client.query(`SELECT set_config('app.current_org_id', $1, true)`, [
+      ctx.organisationId ? String(ctx.organisationId) : '',
+    ]);
+    const upperRole = ctx.roleCode ? ctx.roleCode.toUpperCase() : '';
+    const normalizedRole =
+      upperRole === 'SYSTEM_ADMIN'
+        ? 'super_admin'
+        : upperRole === 'HIRING_MANAGER'
+          ? ctx.organisationType === 'PUBLIC_SECTOR'
+            ? 'placement_officer'
+            : 'employer'
+          : ctx.roleCode
+            ? ctx.roleCode.toLowerCase()
+            : '';
     await client.query(`SELECT set_config('app.current_role', $1, true)`, [
-      ctx.roleCode || '',
+      normalizedRole,
     ]);
 
     const result = await fn(client);

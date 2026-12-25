@@ -13,6 +13,8 @@ const onboardingSchema = z.object({
   websiteUrl: z.string().url().max(255).optional().or(z.literal('')),
   description: z.string().max(1000).optional(),
   primaryContactEmail: z.string().email().optional().or(z.literal('')),
+  registrationTypeCode: z.enum(['TAX_ID', 'COMPANY_NO', 'VAT']).default('COMPANY_NO'),
+  registrationIdentifier: z.string().max(60).optional().or(z.literal('')),
 });
 
 const verifySchema = z.object({
@@ -89,6 +91,36 @@ async function handleOnboarding(
         ) VALUES ($1, $2, $3, NULL, $1, now(), $1, $1)`,
         [userId, roleRes.rows[0].id, accountId]
       );
+
+      // For EMPLOYER onboarding, also assign separate ORGANISATION-scoped Employer (HIRING_MANAGER) role on the first child org
+      if (typeCode === 'EMPLOYER') {
+        const empRoleRes = await client.query("SELECT id FROM public.access_role WHERE code = 'HIRING_MANAGER' LIMIT 1");
+        if (empRoleRes.rows[0]) {
+          await client.query(
+            `INSERT INTO public.user_role (
+              user_account_id, access_role_id, account_id, organisation_id,
+              assigned_by_user_account_id, valid_from, created_by, updated_by
+            ) VALUES ($1, $2, NULL, $3, $1, now(), $1, $1)`,
+            [userId, empRoleRes.rows[0].id, orgId]
+          );
+        }
+      }
+
+      if (d.registrationIdentifier && d.registrationIdentifier.trim().length >= 4) {
+        const clean = d.registrationIdentifier.trim();
+        const masked = `***-**-${clean.slice(-4)}`;
+        const encrypted = crypto.createHash('sha256').update(`enc:${clean}`).digest();
+        const hmac = crypto.createHmac('sha256', 'talentra-reg-hmac').update(clean.toUpperCase()).digest();
+        const rt = await client.query('SELECT id FROM public.registration_type WHERE code = $1 LIMIT 1', [d.registrationTypeCode]);
+        await client.query(
+          `INSERT INTO public.organisation_registration (
+             organisation_id, registration_type_id, country_id,
+             identifier_encrypted, identifier_hmac, identifier_masked, key_version,
+             issued_date, created_by, updated_by
+           ) VALUES ($1, $2, 1, $3, $4, $5, 1, CURRENT_DATE, $6, $6)`,
+          [orgId, rt.rows[0].id, encrypted, hmac, masked, userId]
+        );
+      }
 
       await client.query(
         `SELECT public.fn_write_audit_log('CREATE', 'SUCCESS', 'ORGANISATION', $1, 'ACCOUNT', $2, NULL, jsonb_build_object('type', $3::text, 'status', 'PENDING'), NULL, NULL)`,
@@ -167,13 +199,22 @@ orgRouter.get(
                   os.code AS organisation_status,
                   vs.code AS verification_status,
                   o.website_url,
-                  o.created_at
+                  o.created_at,
+                  vrm.identifier_masked,
+                  vrm.registration_type_code
                FROM public.organisation o
                JOIN public.organisation_type ot ON ot.id = o.organisation_type_id
                JOIN public.organisation_status os ON os.id = o.organisation_status_id
                JOIN public.verification_status vs ON vs.id = o.verification_status_id
+               LEFT JOIN LATERAL (
+                 SELECT m.identifier_masked, rt.code AS registration_type_code
+                 FROM public.v_organisation_registration_masked m
+                 JOIN public.registration_type rt ON rt.id = m.registration_type_id
+                 WHERE m.organisation_id = o.id
+                 ORDER BY m.id DESC LIMIT 1
+               ) vrm ON true
                WHERE o.deleted_at IS NULL
-                 AND ($1::text IS NULL OR ot.code = $1)
+                 AND ($1::text IS NULL OR ($1 = 'CONSULTANCY' AND ot.code IN ('AGENCY', 'CONSULTANCY')) OR ot.code = $1)
                  AND ($2::text IS NULL OR vs.code = $2)
                  AND ($3 = '' OR o.organisation_name ILIKE '%' || $3 || '%')
                ORDER BY o.created_at DESC, o.id DESC
@@ -186,7 +227,7 @@ orgRouter.get(
                JOIN public.organisation_type ot ON ot.id = o.organisation_type_id
                JOIN public.verification_status vs ON vs.id = o.verification_status_id
                WHERE o.deleted_at IS NULL
-                 AND ($1::text IS NULL OR ot.code = $1)
+                 AND ($1::text IS NULL OR ($1 = 'CONSULTANCY' AND ot.code IN ('AGENCY', 'CONSULTANCY')) OR ot.code = $1)
                  AND ($2::text IS NULL OR vs.code = $2)
                  AND ($3 = '' OR o.organisation_name ILIKE '%' || $3 || '%')`,
               [typeFilter, verFilter, search]
@@ -207,12 +248,11 @@ orgRouter.get(
   }
 );
 
-// Super Admin verification approval / rejection (atomic update + valid audit log action)
+// Admin & Super Admin verification approval / rejection (records immutable organisation_verification decision + audit log)
 orgRouter.post(
   '/organisations/:id/verify',
   requireAuth,
-  requirePermission('ORG_VERIFY'),
-  requireRole('SYSTEM_ADMIN'),
+  requireRole('SYSTEM_ADMIN', 'SUPPORT'),
   async (req, res, next) => {
     try {
       const orgId = Number(req.params.id);
@@ -227,26 +267,21 @@ orgRouter.post(
       const result = await withRlsTransaction(
         { dbRole: 'talentra_admin', userId: req.auth!.userId, roleCode: req.auth!.roleCode },
         async (client) => {
-          const vs = await client.query(`SELECT id FROM public.verification_status WHERE code = $1 LIMIT 1`, [parsed.data.status]);
-          if (!vs.rows[0]) throw new ApiError(400, 'INVALID_STATUS', 'Unknown verification status.');
-
-          const upd = await client.query(
-            `UPDATE public.organisation
-             SET verification_status_id = $1,
-                 verified_at = CASE WHEN $2::text = 'VERIFIED' THEN now() ELSE verified_at END,
-                 updated_at = now(),
-                 updated_by = $3
-             WHERE id = $4 AND deleted_at IS NULL
-             RETURNING id, account_id, organisation_name`,
-            [vs.rows[0].id, parsed.data.status, req.auth!.userId, orgId]
+          const regRes = await client.query(
+            `SELECT id FROM public.v_organisation_registration_masked WHERE organisation_id = $1 ORDER BY id DESC LIMIT 1`,
+            [orgId]
           );
-          if (!upd.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Organisation not found.');
+          const regId = regRes.rows[0]?.id ?? null;
 
-          await client.query(
-            `SELECT public.fn_write_audit_log('UPDATE', 'SUCCESS', 'ORGANISATION', $1, 'ACCOUNT', $2, NULL, jsonb_build_object('verification_status', $3::text, 'note', $4::text), NULL, NULL)`,
-            [orgId, upd.rows[0].account_id, parsed.data.status, parsed.data.decisionNote || 'Reviewed via Super Admin Console']
+          const verRes = await client.query(
+            `SELECT public.fn_record_verification($1, $2, 'MANUAL_REVIEW', $3, NULL, NULL, NULL, NULL, $4) AS verification_id`,
+            [orgId, parsed.data.status, regId, parsed.data.decisionNote || 'Reviewed via Admin Verification Queue']
           );
-          return { organisationId: orgId, status: parsed.data.status };
+          return {
+            organisationId: orgId,
+            verificationId: verRes.rows[0].verification_id,
+            status: parsed.data.status,
+          };
         }
       );
 
@@ -333,7 +368,7 @@ orgRouter.get(
           );
           if (!orgRes.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Organisation not found.');
 
-          const [statsRes, jobsRes] = await Promise.all([
+          const [statsRes, jobsRes, maskedRegRes, verHistRes] = await Promise.all([
             client.query(
               `SELECT
                  (SELECT count(*)::int FROM public.job_requirement WHERE organisation_id = $1 AND deleted_at IS NULL) AS total_jobs,
@@ -349,8 +384,33 @@ orgRouter.get(
                ORDER BY id DESC LIMIT 10`,
               [orgId]
             ),
+            client.query(
+              `SELECT m.id, rt.code AS registration_type, m.identifier_masked, m.issued_date, m.expires_date
+               FROM public.v_organisation_registration_masked m
+               JOIN public.registration_type rt ON rt.id = m.registration_type_id
+               WHERE m.organisation_id = $1
+               ORDER BY m.id DESC`,
+              [orgId]
+            ),
+            client.query(
+              `SELECT ov.id, vs.code AS status_code, vm.code AS method_code,
+                      ua.display_name AS reviewer_name, ov.decided_at, ov.decision_note
+               FROM public.organisation_verification ov
+               JOIN public.verification_status vs ON vs.id = ov.verification_status_id
+               JOIN public.verification_method vm ON vm.id = ov.verification_method_id
+               LEFT JOIN public.user_account ua ON ua.id = ov.reviewed_by_user_account_id
+               WHERE ov.organisation_id = $1
+               ORDER BY ov.id DESC LIMIT 10`,
+              [orgId]
+            ),
           ]);
-          return { organisation: orgRes.rows[0], stats: statsRes.rows[0], recentJobs: jobsRes.rows };
+          return {
+            organisation: orgRes.rows[0],
+            stats: statsRes.rows[0],
+            recentJobs: jobsRes.rows,
+            maskedRegistrations: maskedRegRes.rows,
+            verificationHistory: verHistRes.rows,
+          };
         }
       );
       res.json({ data });

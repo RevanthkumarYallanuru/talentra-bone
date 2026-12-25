@@ -1,7 +1,11 @@
 export interface RoleAssignment {
   roleCode: string;
   accountId: number | null;
+  accountName?: string | null;
   organisationId: number | null;
+  organisationName?: string | null;
+  organisationType?: string | null;
+  verificationStatus?: string | null;
 }
 
 export interface AuthContext {
@@ -13,6 +17,7 @@ export interface AuthContext {
   roles: RoleAssignment[];
   accountId: number | null;
   organisationId: number | null;
+  organisationType?: string | null;
   mustChangePassword: boolean;
   permissions: string[];
 }

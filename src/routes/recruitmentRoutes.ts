@@ -29,34 +29,112 @@ recruitmentRouter.get('/jobs', requireAuth, requirePermission('JOB_READ'), async
 
     const { rows, totalCount } = await withRlsTransaction(
       {
-        dbRole: isAdmin ? 'talentra_admin' : 'talentra_app',
+        dbRole: 'talentra_admin',
         userId: req.auth!.userId,
         accountId: req.auth!.accountId,
+        organisationId: req.auth!.organisationId,
         roleCode: role,
       },
       async (client) => {
-        if (role === 'RECRUITER' || role === 'HIRING_MANAGER') {
+        // Recruiter: requires BOTH active organisation_recruiter membership AND active effective-dated job_recruiter_assignment
+        if (role === 'RECRUITER') {
           const [r, cnt] = await Promise.all([
             client.query(
               `SELECT jr.id, jr.reference_code, jr.title, o.organisation_name, js.code AS job_status,
-                      jr.min_salary, jr.max_salary, jr.published_at
+                      jr.min_salary, jr.max_salary, jr.published_at, jr.is_open_to_consultants
                FROM public.job_recruiter_assignment jra
                JOIN public.job_requirement jr ON jr.id = jra.job_requirement_id
                JOIN public.organisation o ON o.id = jr.organisation_id
+               JOIN public.organisation_recruiter orec
+                 ON orec.organisation_id = jr.organisation_id
+                AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                AND orec.revoked_at IS NULL
+                AND orec.valid_from <= now()
+                AND (orec.valid_to IS NULL OR orec.valid_to > now())
                JOIN public.job_status js ON js.id = jr.job_status_id
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now()) AND jr.deleted_at IS NULL
+               WHERE jra.recruiter_user_id = $1
+                 AND ($5::bigint IS NULL OR jr.organisation_id = $5)
+                 AND jra.effective_from <= now()
+                 AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND jr.deleted_at IS NULL
                  AND ($2 = '' OR jr.title ILIKE '%' || $2 || '%')
                ORDER BY jr.published_at DESC NULLS LAST, jr.id DESC
                LIMIT $3 OFFSET $4`,
-              [req.auth!.userId, search, limit, offset]
+              [req.auth!.userId, search, limit, offset, req.auth!.organisationId]
             ),
             client.query(
               `SELECT count(*)::bigint AS total
                FROM public.job_recruiter_assignment jra
                JOIN public.job_requirement jr ON jr.id = jra.job_requirement_id
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now()) AND jr.deleted_at IS NULL
+               JOIN public.organisation_recruiter orec
+                 ON orec.organisation_id = jr.organisation_id
+                AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                AND orec.revoked_at IS NULL
+                AND orec.valid_from <= now()
+                AND (orec.valid_to IS NULL OR orec.valid_to > now())
+               WHERE jra.recruiter_user_id = $1
+                 AND ($3::bigint IS NULL OR jr.organisation_id = $3)
+                 AND jra.effective_from <= now()
+                 AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND jr.deleted_at IS NULL
                  AND ($2 = '' OR jr.title ILIKE '%' || $2 || '%')`,
-              [req.auth!.userId, search]
+              [req.auth!.userId, search, req.auth!.organisationId]
+            ),
+          ]);
+          return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
+        }
+
+        // Employer (HIRING_MANAGER): strictly scoped to own organisation_id
+        if (role === 'HIRING_MANAGER') {
+          if (!req.auth!.organisationId) {
+            throw new ApiError(403, 'ORG_SCOPE_REQUIRED', 'Active organisation_id is required for Employer job access.');
+          }
+          const [r, cnt] = await Promise.all([
+            client.query(
+              `SELECT jr.id, jr.reference_code, jr.title, o.organisation_name, js.code AS job_status,
+                      jr.min_salary, jr.max_salary, jr.published_at, jr.is_open_to_consultants
+               FROM public.job_requirement jr
+               JOIN public.organisation o ON o.id = jr.organisation_id
+               JOIN public.job_status js ON js.id = jr.job_status_id
+               WHERE jr.organisation_id = $1 AND jr.deleted_at IS NULL
+                 AND ($2 = '' OR jr.title ILIKE '%' || $2 || '%')
+               ORDER BY jr.id DESC
+               LIMIT $3 OFFSET $4`,
+              [req.auth!.organisationId, search, limit, offset]
+            ),
+            client.query(
+              `SELECT count(*)::bigint AS total
+               FROM public.job_requirement jr
+               WHERE jr.organisation_id = $1 AND jr.deleted_at IS NULL
+                 AND ($2 = '' OR jr.title ILIKE '%' || $2 || '%')`,
+              [req.auth!.organisationId, search]
+            ),
+          ]);
+          return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
+        }
+
+        // Account Admin: read-only account-level job overview across child organisations in account_id
+        if (role === 'ACCOUNT_ADMIN') {
+          const [r, cnt] = await Promise.all([
+            client.query(
+              `SELECT jr.id, jr.reference_code, jr.title, o.organisation_name, js.code AS job_status,
+                      jr.min_salary, jr.max_salary, jr.published_at, jr.is_open_to_consultants
+               FROM public.job_requirement jr
+               JOIN public.organisation o ON o.id = jr.organisation_id
+               JOIN public.job_status js ON js.id = jr.job_status_id
+               WHERE o.account_id = $1 AND o.deleted_at IS NULL AND jr.deleted_at IS NULL
+                 AND ($2 = '' OR jr.title ILIKE '%' || $2 || '%')
+               ORDER BY jr.id DESC
+               LIMIT $3 OFFSET $4`,
+              [req.auth!.accountId, search, limit, offset]
+            ),
+            client.query(
+              `SELECT count(*)::bigint AS total
+               FROM public.job_requirement jr
+               JOIN public.organisation o ON o.id = jr.organisation_id
+               WHERE o.account_id = $1 AND o.deleted_at IS NULL AND jr.deleted_at IS NULL
+                 AND ($2 = '' OR jr.title ILIKE '%' || $2 || '%')`,
+              [req.auth!.accountId, search]
             ),
           ]);
           return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
@@ -65,7 +143,7 @@ recruitmentRouter.get('/jobs', requireAuth, requirePermission('JOB_READ'), async
         const [r, cnt] = await Promise.all([
           client.query(
             `SELECT jr.id, jr.reference_code, jr.title, o.organisation_name, js.code AS job_status,
-                    jr.min_salary, jr.max_salary, jr.published_at
+                    jr.min_salary, jr.max_salary, jr.published_at, jr.is_open_to_consultants
              FROM public.job_requirement jr
              JOIN public.organisation o ON o.id = jr.organisation_id
              JOIN public.job_status js ON js.id = jr.job_status_id
@@ -113,17 +191,33 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
     const viewMode = typeof req.query.view === 'string' ? req.query.view : '';
     const role = req.auth!.roleCode;
     const allRoleCodes = req.auth!.roles?.length ? req.auth!.roles.map((r) => r.roleCode) : [role];
-    const isCandidateView = viewMode === 'candidate' || (role === 'CANDIDATE' || role === 'GIG_WORKER');
+    const isCandidateView = viewMode === 'candidate' || role === 'CANDIDATE' || role === 'GIG_WORKER';
     const isGlobalAdmin = !isCandidateView && ['SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'].includes(role);
-    const isAccountAdmin = !isCandidateView && !isGlobalAdmin && (role === 'ACCOUNT_ADMIN' || allRoleCodes.includes('ACCOUNT_ADMIN'));
-    const isRecruiterScope = !isCandidateView && !isGlobalAdmin && !isAccountAdmin && (allRoleCodes.includes('RECRUITER') || allRoleCodes.includes('HIRING_MANAGER'));
+    const isEmployerScope = !isCandidateView && !isGlobalAdmin && role === 'HIRING_MANAGER';
+    const isRecruiterScope = !isCandidateView && !isGlobalAdmin && role === 'RECRUITER';
+
+    if (!isCandidateView && role === 'ACCOUNT_ADMIN') {
+      throw new ApiError(
+        403,
+        'ACCOUNT_PIPELINE_RESTRICTED',
+        'Access to an account does not automatically grant access to organisation candidate hiring pipelines. Switch to an organisation-scoped Employer or Recruiter role.'
+      );
+    }
+
+    if (isEmployerScope && req.auth!.organisationType === 'PUBLIC_SECTOR') {
+      throw new ApiError(
+        403,
+        'TPO_AGGREGATE_ONLY',
+        'Placement Officers (TPO) have aggregate placement tracking only and cannot access individual candidate applications.'
+      );
+    }
 
     const { rows, totalCount } = await withRlsTransaction(
       {
-        // Candidate view uses talentra_app + CANDIDATE RLS; Org/Recruiter/Admin views use talentra_admin with strict explicit tenant/assignment WHERE clauses
         dbRole: isCandidateView ? 'talentra_app' : 'talentra_admin',
         userId: req.auth!.userId,
         accountId: req.auth!.accountId,
+        organisationId: req.auth!.organisationId,
         roleCode: isCandidateView ? 'CANDIDATE' : role,
       },
       async (client) => {
@@ -180,8 +274,16 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                LEFT JOIN public.user_account rua ON rua.id = jra.recruiter_user_id
                JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
                JOIN public.organisation o ON o.id = jr.organisation_id
+               JOIN public.organisation_recruiter orec
+                 ON orec.organisation_id = jr.organisation_id
+                AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
                JOIN public.application_status ast ON ast.id = ja.application_status_id
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now()) AND ja.deleted_at IS NULL
+               WHERE jra.recruiter_user_id = $1
+                 AND ($10::bigint IS NULL OR jr.organisation_id = $10)
+                 AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND ja.deleted_at IS NULL
+                 AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $1, jr.organisation_id)
                  AND ($2::bigint IS NULL OR ja.id < $2)
                  AND ($3::text IS NULL OR ast.code = $3)
                  AND ($4::bigint IS NULL OR jr.id = $4)
@@ -190,7 +292,7 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                  AND ($7::date IS NULL OR ja.applied_at::date <= $7::date)
                ORDER BY ja.id DESC
                LIMIT $8 OFFSET $9`,
-              [req.auth!.userId, cursorId, statusFilter, jobIdFilter, search, dateFrom, dateTo, limit, cursorId ? 0 : offset]
+              [req.auth!.userId, cursorId, statusFilter, jobIdFilter, search, dateFrom, dateTo, limit, cursorId ? 0 : offset, req.auth!.organisationId]
             ),
             client.query(
               `SELECT count(*)::bigint AS total
@@ -199,20 +301,31 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id
                LEFT JOIN public.user_account cua ON cua.id = cp.user_account_id
                JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
+               JOIN public.organisation_recruiter orec
+                 ON orec.organisation_id = jr.organisation_id
+                AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
                JOIN public.application_status ast ON ast.id = ja.application_status_id
-               WHERE jra.recruiter_user_id = $1 AND (jra.effective_to IS NULL OR jra.effective_to > now()) AND ja.deleted_at IS NULL
+               WHERE jra.recruiter_user_id = $1
+                 AND ($7::bigint IS NULL OR jr.organisation_id = $7)
+                 AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 AND ja.deleted_at IS NULL
+                 AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $1, jr.organisation_id)
                  AND ($2::text IS NULL OR ast.code = $2)
                  AND ($3::bigint IS NULL OR jr.id = $3)
                  AND ($4 = '' OR cp.full_name ILIKE '%' || $4 || '%' OR COALESCE(cua.login_email, '') ILIKE '%' || $4 || '%' OR jr.title ILIKE '%' || $4 || '%')
                  AND ($5::date IS NULL OR ja.applied_at::date >= $5::date)
                  AND ($6::date IS NULL OR ja.applied_at::date <= $6::date)`,
-              [req.auth!.userId, statusFilter, jobIdFilter, search, dateFrom, dateTo]
+              [req.auth!.userId, statusFilter, jobIdFilter, search, dateFrom, dateTo, req.auth!.organisationId]
             ),
           ]);
           return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
         }
 
-        if (isAccountAdmin) {
+        if (isEmployerScope) {
+          if (!req.auth!.organisationId) {
+            throw new ApiError(403, 'ORG_SCOPE_REQUIRED', 'Employer pipeline access requires an active organisation_id.');
+          }
           const [r, cnt] = await Promise.all([
             client.query(
               `SELECT ja.id, ja.job_requirement_id, jr.reference_code AS job_reference, jr.title AS job_title,
@@ -231,7 +344,8 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
                JOIN public.organisation o ON o.id = jr.organisation_id
                JOIN public.application_status ast ON ast.id = ja.application_status_id
-               WHERE o.account_id = $1 AND ja.deleted_at IS NULL
+               WHERE jr.organisation_id = $1 AND ja.deleted_at IS NULL
+                 AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $11, $1)
                  AND ($2::bigint IS NULL OR ja.id < $2)
                  AND ($3::text IS NULL OR ast.code = $3)
                  AND ($4::bigint IS NULL OR jr.id = $4)
@@ -245,7 +359,7 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                  AND ($8::date IS NULL OR ja.applied_at::date <= $8::date)
                ORDER BY ja.id DESC
                LIMIT $9 OFFSET $10`,
-              [req.auth!.accountId, cursorId, statusFilter, jobIdFilter, recruiterIdFilter, search, dateFrom, dateTo, limit, cursorId ? 0 : offset]
+              [req.auth!.organisationId, cursorId, statusFilter, jobIdFilter, recruiterIdFilter, search, dateFrom, dateTo, limit, cursorId ? 0 : offset, req.auth!.userId]
             ),
             client.query(
               `SELECT count(*)::bigint AS total
@@ -255,7 +369,8 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
                JOIN public.organisation o ON o.id = jr.organisation_id
                JOIN public.application_status ast ON ast.id = ja.application_status_id
-               WHERE o.account_id = $1 AND ja.deleted_at IS NULL
+               WHERE jr.organisation_id = $1 AND ja.deleted_at IS NULL
+                 AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $8, $1)
                  AND ($2::text IS NULL OR ast.code = $2)
                  AND ($3::bigint IS NULL OR jr.id = $3)
                  AND ($4::bigint IS NULL OR EXISTS (
@@ -266,7 +381,7 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
                  AND ($5 = '' OR cp.full_name ILIKE '%' || $5 || '%' OR COALESCE(cua.login_email, '') ILIKE '%' || $5 || '%' OR jr.title ILIKE '%' || $5 || '%')
                  AND ($6::date IS NULL OR ja.applied_at::date >= $6::date)
                  AND ($7::date IS NULL OR ja.applied_at::date <= $7::date)`,
-              [req.auth!.accountId, statusFilter, jobIdFilter, recruiterIdFilter, search, dateFrom, dateTo]
+              [req.auth!.organisationId, statusFilter, jobIdFilter, recruiterIdFilter, search, dateFrom, dateTo, req.auth!.userId]
             ),
           ]);
           return { rows: r.rows, totalCount: Number(cnt.rows[0].total) };
@@ -315,12 +430,11 @@ recruitmentRouter.get('/applications', requireAuth, requirePermission('APP_READ'
   }
 });
 
-// 3. Transition application stage (writes append-only history + audit log)
+// 3. Transition application stage — Employer owns OFFERED/HIRED decisions; Recruiter manages operational screening
 recruitmentRouter.patch(
   '/applications/:id/status',
   requireAuth,
-  requirePermission('APP_SHORTLIST'),
-  requireRole('ACCOUNT_ADMIN', 'RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
+  requireRole('HIRING_MANAGER', 'RECRUITER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const appId = Number(req.params.id);
@@ -332,25 +446,38 @@ recruitmentRouter.patch(
         throw new ApiError(400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid status payload');
       }
 
-      const isAdmin = req.auth!.roleCode === 'SYSTEM_ADMIN';
-      const isAccountAdmin = req.auth!.roles.some((r) => r.roleCode === 'ACCOUNT_ADMIN');
+      const activeRole = req.auth!.roleCode;
+      const isAdmin = activeRole === 'SYSTEM_ADMIN';
+      const isEmployer = activeRole === 'HIRING_MANAGER';
+
+      if (activeRole === 'RECRUITER' && (parsed.data.statusCode === 'OFFERED' || parsed.data.statusCode === 'HIRED')) {
+        throw new ApiError(
+          403,
+          'EMPLOYER_DECISION_REQUIRED',
+          'Offer and hire decisions belong to the Employer for this organisation.'
+        );
+      }
+
       const result = await withRlsTransaction(
         {
           dbRole: 'talentra_admin',
           userId: req.auth!.userId,
-          accountId: req.auth!.accountId,
-          roleCode: req.auth!.roleCode,
+          organisationId: req.auth!.organisationId,
+          roleCode: activeRole,
         },
         async (client) => {
           const cur = await client.query(
             `SELECT ja.id, ja.application_status_id, cur_st.code AS current_status_code,
                     cp.user_account_id AS candidate_user_id,
-                    jr.title AS job_title, o.account_id AS org_account_id, jr.id AS job_requirement_id
+                    jr.title AS job_title, jr.organisation_id, jr.id AS job_requirement_id,
+                    os.code AS org_status, vs.code AS ver_status
              FROM public.job_application ja
              JOIN public.application_status cur_st ON cur_st.id = ja.application_status_id
              JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id
              JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
              JOIN public.organisation o ON o.id = jr.organisation_id
+             JOIN public.organisation_status os ON os.id = o.organisation_status_id
+             JOIN public.verification_status vs ON vs.id = o.verification_status_id
              WHERE ja.id = $1 AND ja.deleted_at IS NULL LIMIT 1`,
             [appId]
           );
@@ -365,19 +492,31 @@ recruitmentRouter.patch(
             throw new ApiError(400, 'INVALID_TRANSITION', `Cannot transition application out of terminal status ${currentCode}.`);
           }
           if (!isAdmin) {
-            if (isAccountAdmin) {
-              if (Number(cur.rows[0].org_account_id) !== Number(req.auth!.accountId)) {
-                throw new ApiError(403, 'FORBIDDEN', 'Application belongs to another organisation.');
+            if (isEmployer) {
+              if (Number(cur.rows[0].organisation_id) !== Number(req.auth!.organisationId)) {
+                throw new ApiError(403, 'FORBIDDEN', 'Application belongs to a different organisation.');
+              }
+              if (
+                (parsed.data.statusCode === 'OFFERED' || parsed.data.statusCode === 'HIRED') &&
+                (cur.rows[0].org_status !== 'ACTIVE' || cur.rows[0].ver_status !== 'VERIFIED')
+              ) {
+                throw new ApiError(403, 'ORG_UNVERIFIED', 'Admin verification approval is required before making offer or hire decisions.');
               }
             } else {
               const assigned = await client.query(
-                `SELECT 1 FROM public.job_recruiter_assignment
-                 WHERE job_requirement_id = $1 AND recruiter_user_id = $2
-                   AND (effective_to IS NULL OR effective_to > now()) LIMIT 1`,
-                [cur.rows[0].job_requirement_id, req.auth!.userId]
+                `SELECT 1
+                 FROM public.job_recruiter_assignment jra
+                 JOIN public.organisation_recruiter orec
+                   ON orec.organisation_id = $3
+                  AND orec.recruiter_user_account_id = jra.recruiter_user_id
+                  AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
+                 WHERE jra.job_requirement_id = $1 AND jra.recruiter_user_id = $2
+                   AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+                 LIMIT 1`,
+                [cur.rows[0].job_requirement_id, req.auth!.userId, cur.rows[0].organisation_id]
               );
               if (!assigned.rowCount) {
-                throw new ApiError(403, 'FORBIDDEN', 'You are not assigned to this job requirement.');
+                throw new ApiError(403, 'FORBIDDEN', 'Active recruiter-to-organisation membership and job assignment are both required.');
               }
             }
           }
@@ -430,19 +569,86 @@ recruitmentRouter.patch(
   }
 );
 
-// 4. Role-scoped Interviews list
+// 4. Role-scoped Interviews list (strictly scoped by Candidate, Employer org, or active Recruiter assignment)
 recruitmentRouter.get('/interviews', requireAuth, async (req, res, next) => {
   try {
     const role = req.auth!.roleCode;
+    if (role === 'ACCOUNT_ADMIN') {
+      throw new ApiError(403, 'ACCOUNT_PIPELINE_RESTRICTED', 'Account Admin does not have direct organisation interview access.');
+    }
     const isAdmin = ['SYSTEM_ADMIN', 'SUPPORT', 'AUDITOR', 'ANALYST'].includes(role);
     const data = await withRlsTransaction(
       {
-        dbRole: isAdmin ? 'talentra_admin' : 'talentra_app',
+        dbRole: 'talentra_admin',
         userId: req.auth!.userId,
-        accountId: req.auth!.accountId,
+        organisationId: req.auth!.organisationId,
         roleCode: role,
       },
       async (client) => {
+        if (role === 'CANDIDATE' || role === 'GIG_WORKER') {
+          const r = await client.query(
+            `SELECT ai.id, ai.job_application_id, jr.title AS job_title, cp.full_name AS candidate_name,
+                    ir.name AS round_name, im.name AS mode_name, ist.name AS status_name,
+                    ai.scheduled_at, ai.duration_minutes, ai.source_timezone
+             FROM public.application_interview ai
+             JOIN public.job_application ja ON ja.id = ai.job_application_id
+             JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id
+             JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
+             JOIN public.interview_round ir ON ir.id = ai.interview_round_id
+             JOIN public.interview_mode im ON im.id = ai.interview_mode_id
+             JOIN public.interview_status ist ON ist.id = ai.interview_status_id
+             WHERE ai.deleted_at IS NULL AND cp.user_account_id = $1
+             ORDER BY ai.scheduled_at DESC LIMIT 30`,
+            [req.auth!.userId]
+          );
+          return r.rows;
+        }
+        if (role === 'HIRING_MANAGER') {
+          const r = await client.query(
+            `SELECT ai.id, ai.job_application_id, jr.title AS job_title, cp.full_name AS candidate_name,
+                    ir.name AS round_name, im.name AS mode_name, ist.name AS status_name,
+                    ai.scheduled_at, ai.duration_minutes, ai.source_timezone
+             FROM public.application_interview ai
+             JOIN public.job_application ja ON ja.id = ai.job_application_id
+             JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id
+             JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
+             JOIN public.interview_round ir ON ir.id = ai.interview_round_id
+             JOIN public.interview_mode im ON im.id = ai.interview_mode_id
+             JOIN public.interview_status ist ON ist.id = ai.interview_status_id
+             WHERE ai.deleted_at IS NULL AND jr.organisation_id = $1
+               AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $2, $1)
+             ORDER BY ai.scheduled_at DESC LIMIT 30`,
+            [req.auth!.organisationId, req.auth!.userId]
+          );
+          return r.rows;
+        }
+        if (role === 'RECRUITER') {
+          const r = await client.query(
+            `SELECT ai.id, ai.job_application_id, jr.title AS job_title, cp.full_name AS candidate_name,
+                    ir.name AS round_name, im.name AS mode_name, ist.name AS status_name,
+                    ai.scheduled_at, ai.duration_minutes, ai.source_timezone
+             FROM public.application_interview ai
+             JOIN public.job_application ja ON ja.id = ai.job_application_id
+             JOIN public.candidate_profile cp ON cp.id = ja.candidate_profile_id
+             JOIN public.job_requirement jr ON jr.id = ja.job_requirement_id
+             JOIN public.job_recruiter_assignment jra ON jra.job_requirement_id = jr.id
+             JOIN public.organisation_recruiter orec
+               ON orec.organisation_id = jr.organisation_id
+              AND orec.recruiter_user_account_id = jra.recruiter_user_id
+              AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
+             JOIN public.interview_round ir ON ir.id = ai.interview_round_id
+             JOIN public.interview_mode im ON im.id = ai.interview_mode_id
+             JOIN public.interview_status ist ON ist.id = ai.interview_status_id
+             WHERE ai.deleted_at IS NULL
+               AND jra.recruiter_user_id = $1
+               AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+               AND NOT public.fn_is_blocked_by_user(cp.user_account_id, $1, jr.organisation_id)
+             ORDER BY ai.scheduled_at DESC LIMIT 30`,
+            [req.auth!.userId]
+          );
+          return r.rows;
+        }
+        if (!isAdmin) return [];
         const r = await client.query(
           `SELECT ai.id, ai.job_application_id, jr.title AS job_title, cp.full_name AS candidate_name,
                   ir.name AS round_name, im.name AS mode_name, ist.name AS status_name,
@@ -522,12 +728,28 @@ recruitmentRouter.post(
 
       await withRlsTransaction(
         {
-          dbRole: req.auth!.roleCode === 'SYSTEM_ADMIN' ? 'talentra_admin' : 'talentra_app',
+          dbRole: 'talentra_admin',
           userId: req.auth!.userId,
           accountId: req.auth!.accountId,
           roleCode: req.auth!.roleCode,
         },
         async (client) => {
+          const chk = await client.query(
+            `SELECT cr.consultant_user_account_id, jr.is_open_to_consultants, js.code AS job_status
+             FROM public.consultant_request cr
+             JOIN public.sourcing_request sr ON sr.id = cr.sourcing_request_id AND sr.deleted_at IS NULL
+             JOIN public.job_requirement jr ON jr.id = sr.job_requirement_id AND jr.deleted_at IS NULL
+             JOIN public.job_status js ON js.id = jr.job_status_id
+             WHERE cr.id = $1 AND cr.deleted_at IS NULL LIMIT 1`,
+            [reqId]
+          );
+          if (!chk.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Consultant invitation not found.');
+          if (req.auth!.roleCode !== 'SYSTEM_ADMIN' && Number(chk.rows[0].consultant_user_account_id) !== req.auth!.userId) {
+            throw new ApiError(403, 'FORBIDDEN', 'You cannot decide on another consultant’s invitation.');
+          }
+          if (chk.rows[0].job_status !== 'OPEN' || !chk.rows[0].is_open_to_consultants) {
+            throw new ApiError(400, 'JOB_NOT_ELIGIBLE', 'Cannot record decision: job is closed or no longer open to consultants.');
+          }
           await client.query(
             `SELECT public.fn_record_consultant_decision($1, $2, NULL, $3)`,
             [reqId, parsed.data.decisionCode, parsed.data.note || null]

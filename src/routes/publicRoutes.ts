@@ -35,7 +35,7 @@ publicRouter.get('/public/stats', async (_req, res, next) => {
             (SELECT count(*)::bigint FROM public.job_requirement WHERE deleted_at IS NULL) AS total_jobs,
             (SELECT count(*)::bigint FROM public.candidate_profile WHERE deleted_at IS NULL) AS total_candidates,
             (SELECT count(*)::bigint FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id = 1 AND verification_status_id = 1 AND organisation_status_id = 1) AS total_organisations,
-            (SELECT count(*)::bigint FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id = 3 AND verification_status_id = 1 AND organisation_status_id = 1) AS total_consultancies,
+            (SELECT count(*)::bigint FROM public.organisation WHERE deleted_at IS NULL AND organisation_type_id IN (2, 3) AND verification_status_id = 1 AND organisation_status_id = 1) AS total_consultancies,
             (SELECT count(*)::bigint FROM public.job_application WHERE deleted_at IS NULL) AS total_applications
         `),
         client.query(`
@@ -174,13 +174,14 @@ publicRouter.get('/public/organisations', async (req, res, next) => {
   try {
     const { page, limit, offset } = parsePaging(req.query, 12);
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const type = req.query.type === 'CONSULTANCY' ? 3 : req.query.type === 'EMPLOYER' ? 1 : null;
+    const typeFilter = req.query.type === 'CONSULTANCY' ? 'CONSULTANCY' : req.query.type === 'EMPLOYER' ? 'EMPLOYER' : null;
 
     const params: unknown[] = [];
     const where: string[] = ['o.deleted_at IS NULL', 'o.verification_status_id = 1', 'o.organisation_status_id = 1'];
-    if (type !== null) {
-      params.push(type);
-      where.push(`o.organisation_type_id = $${params.length}`);
+    if (typeFilter === 'EMPLOYER') {
+      where.push(`o.organisation_type_id = 1`);
+    } else if (typeFilter === 'CONSULTANCY') {
+      where.push(`o.organisation_type_id IN (2, 3)`);
     }
     if (q) {
       params.push(`%${q}%`);

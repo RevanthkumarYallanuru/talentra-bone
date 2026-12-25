@@ -7,13 +7,13 @@ import { ApiError } from '../types/auth.js';
 
 export const recruiterWorkflowRouter = Router();
 
-// Helper: verify recruiter has active assignment OR user is ACCOUNT_ADMIN of org OR SYSTEM_ADMIN
+// Helper: verify Employer (HIRING_MANAGER) owns job's organisation_id, OR Recruiter holds BOTH active organisation_recruiter & job_recruiter_assignment, OR SYSTEM_ADMIN
 async function assertApplicationAccess(
   client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> },
   appId: number,
   userId: number,
   roleCode: string,
-  accountId: number | null
+  organisationId: number | null
 ) {
   const res = await client.query(
     `SELECT ja.id, ja.job_requirement_id, ja.candidate_profile_id, ja.resume_version_id,
@@ -32,30 +32,49 @@ async function assertApplicationAccess(
   if (!app) throw new ApiError(404, 'NOT_FOUND', 'Application not found.');
 
   if (roleCode === 'SYSTEM_ADMIN') return app;
-  if (roleCode === 'ACCOUNT_ADMIN') {
-    if (Number(app.org_account_id) !== Number(accountId)) {
-      throw new ApiError(403, 'FORBIDDEN', 'Application does not belong to your organisation.');
+
+  const blk = await client.query(
+    `SELECT public.fn_is_blocked_by_user($1, $2, $3) AS blocked`,
+    [app.candidate_user_id, userId, app.organisation_id]
+  );
+  if (blk.rows[0]?.blocked) {
+    throw new ApiError(403, 'CANDIDATE_BLOCKED', 'Access denied due to candidate privacy/block settings.');
+  }
+
+  if (roleCode === 'HIRING_MANAGER') {
+    if (!organisationId || Number(app.organisation_id) !== Number(organisationId)) {
+      throw new ApiError(403, 'FORBIDDEN', 'Application does not belong to your assigned organisation.');
     }
     return app;
   }
-  const jra = await client.query(
-    `SELECT 1 FROM public.job_recruiter_assignment
-     WHERE job_requirement_id = $1 AND recruiter_user_id = $2
-       AND (effective_to IS NULL OR effective_to > now())
-     LIMIT 1`,
-    [app.job_requirement_id, userId]
-  );
-  if (!jra.rows[0]) {
-    throw new ApiError(403, 'FORBIDDEN', 'You are not actively assigned to this job requirement.');
+
+  if (roleCode === 'RECRUITER') {
+    const jra = await client.query(
+      `SELECT 1
+       FROM public.job_recruiter_assignment jra
+       JOIN public.organisation_recruiter orec
+         ON orec.organisation_id = $3
+        AND orec.recruiter_user_account_id = jra.recruiter_user_id
+        AND orec.revoked_at IS NULL AND orec.valid_from <= now() AND (orec.valid_to IS NULL OR orec.valid_to > now())
+       WHERE jra.job_requirement_id = $1 AND jra.recruiter_user_id = $2
+         AND jra.effective_from <= now() AND (jra.effective_to IS NULL OR jra.effective_to > now())
+       LIMIT 1`,
+      [app.job_requirement_id, userId, app.organisation_id]
+    );
+    if (!jra.rows[0]) {
+      throw new ApiError(403, 'FORBIDDEN', 'Active recruiter-to-organisation membership and job assignment are required.');
+    }
+    return app;
   }
-  return app;
+
+  throw new ApiError(403, 'FORBIDDEN', 'Account Admin does not have direct candidate pipeline access; switch to an Employer or Recruiter role.');
 }
 
 // 1. Recruiter Applicant Detail (structured profile + resume + notes + confidential feedback + timeline)
 recruiterWorkflowRouter.get(
   '/recruiter/applications/:id',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const appId = Number(req.params.id);
@@ -68,7 +87,7 @@ recruiterWorkflowRouter.get(
         },
         async (client) => {
           const app = await assertApplicationAccess(
-            client, appId, req.auth!.userId, req.auth!.roleCode, req.auth!.accountId
+            client, appId, req.auth!.userId, req.auth!.roleCode, req.auth!.organisationId
           );
           const candId = Number(app.candidate_profile_id);
 
@@ -175,7 +194,7 @@ const noteSchema = z.object({ noteBody: z.string().min(2).max(2000) });
 recruiterWorkflowRouter.post(
   '/recruiter/applications/:id/notes',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const appId = Number(req.params.id);
@@ -189,7 +208,7 @@ recruiterWorkflowRouter.post(
           roleCode: req.auth!.roleCode,
         },
         async (client) => {
-          await assertApplicationAccess(client, appId, req.auth!.userId, req.auth!.roleCode, req.auth!.accountId);
+          await assertApplicationAccess(client, appId, req.auth!.userId, req.auth!.roleCode, req.auth!.organisationId);
           const ins = await client.query(
             `INSERT INTO public.application_note (job_application_id, note_visibility_id, note_body, created_by, updated_by)
              VALUES ($1, 1, $2, $3, $3) RETURNING id, note_body, created_at`,
@@ -220,7 +239,7 @@ const scheduleInterviewSchema = z.object({
 recruiterWorkflowRouter.post(
   '/recruiter/interviews',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const parsed = scheduleInterviewSchema.safeParse(req.body);
@@ -234,7 +253,7 @@ recruiterWorkflowRouter.post(
           roleCode: req.auth!.roleCode,
         },
         async (client) => {
-          const app = await assertApplicationAccess(client, d.jobApplicationId, req.auth!.userId, req.auth!.roleCode, req.auth!.accountId);
+          const app = await assertApplicationAccess(client, d.jobApplicationId, req.auth!.userId, req.auth!.roleCode, req.auth!.organisationId);
           const ins = await client.query(
             `INSERT INTO public.application_interview (
                job_application_id, interview_round_id, interview_mode_id, interview_status_id,
@@ -277,7 +296,7 @@ const updateInterviewSchema = z.object({
 recruiterWorkflowRouter.patch(
   '/recruiter/interviews/:id',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const interviewId = Number(req.params.id);
@@ -296,7 +315,7 @@ recruiterWorkflowRouter.patch(
         async (client) => {
           const ivRes = await client.query(`SELECT job_application_id FROM public.application_interview WHERE id = $1 AND deleted_at IS NULL`, [interviewId]);
           if (!ivRes.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Interview not found.');
-          const app = await assertApplicationAccess(client, Number(ivRes.rows[0].job_application_id), req.auth!.userId, req.auth!.roleCode, req.auth!.accountId);
+          const app = await assertApplicationAccess(client, Number(ivRes.rows[0].job_application_id), req.auth!.userId, req.auth!.roleCode, req.auth!.organisationId);
 
           await client.query(
             `UPDATE public.application_interview
@@ -339,7 +358,7 @@ const feedbackSchema = z.object({
 recruiterWorkflowRouter.post(
   '/recruiter/interviews/:id/feedback',
   requireAuth,
-  requireRole('RECRUITER', 'HIRING_MANAGER', 'ACCOUNT_ADMIN', 'SYSTEM_ADMIN'),
+  requireRole('RECRUITER', 'HIRING_MANAGER', 'SYSTEM_ADMIN'),
   async (req, res, next) => {
     try {
       const interviewId = Number(req.params.id);
@@ -358,7 +377,7 @@ recruiterWorkflowRouter.post(
         async (client) => {
           const ivRes = await client.query(`SELECT job_application_id FROM public.application_interview WHERE id = $1 AND deleted_at IS NULL`, [interviewId]);
           if (!ivRes.rows[0]) throw new ApiError(404, 'NOT_FOUND', 'Interview not found.');
-          await assertApplicationAccess(client, Number(ivRes.rows[0].job_application_id), req.auth!.userId, req.auth!.roleCode, req.auth!.accountId);
+          await assertApplicationAccess(client, Number(ivRes.rows[0].job_application_id), req.auth!.userId, req.auth!.roleCode, req.auth!.organisationId);
 
           await client.query(
             `INSERT INTO public.interview_feedback (
