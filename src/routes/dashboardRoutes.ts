@@ -74,11 +74,16 @@ dashboardRouter.get(
               [fromId, toId]
             ),
             client.query(`
-              SELECT ar.code AS role_code, count(ur.id)::int AS active_users
+              SELECT ar.code AS role_code, count(ur.id)::int AS active_assignments
               FROM public.access_role ar
-              LEFT JOIN public.user_role ur ON ur.access_role_id = ar.id AND ur.revoked_at IS NULL
+              LEFT JOIN public.user_role ur
+                ON ur.access_role_id = ar.id
+               AND ur.revoked_at IS NULL
+               AND ur.valid_from <= now()
+               AND (ur.valid_to IS NULL OR ur.valid_to > now())
+               AND ar.is_active = true
               GROUP BY ar.id, ar.code
-              ORDER BY active_users DESC, ar.id
+              ORDER BY active_assignments DESC, ar.id
             `),
             client.query(
               `SELECT
@@ -97,15 +102,29 @@ dashboardRouter.get(
               [fromId, toId]
             ),
             client.query(
-              `SELECT
-                 to_char(date_trunc('${truncUnit}', dd.calendar_date), '${format}') AS period,
-                 COALESCE(SUM(g.active_users_dau), 0)::bigint AS users_registered
-               FROM analytics.agg_platform_growth_daily g
-               JOIN analytics.dim_date dd ON dd.id = g.date_id
-               WHERE dd.calendar_date IS NOT NULL
-                 AND g.date_id BETWEEN $1 AND $2
-               GROUP BY date_trunc('${truncUnit}', dd.calendar_date)
-               ORDER BY date_trunc('${truncUnit}', dd.calendar_date)`,
+              `WITH activity_bounds AS (
+                 SELECT MIN(dd.calendar_date) AS first_day, MAX(dd.calendar_date) AS last_day
+                 FROM analytics.agg_platform_growth_daily g
+                 JOIN analytics.dim_date dd ON dd.id = g.date_id
+                 WHERE g.date_id BETWEEN $1 AND $2
+               ),
+               daily_activity AS (
+                 SELECT dd.calendar_date,
+                        COALESCE(SUM(g.active_users_dau), 0)::numeric AS active_users_dau
+                 FROM analytics.dim_date dd
+                 CROSS JOIN activity_bounds bounds
+                 LEFT JOIN analytics.agg_platform_growth_daily g
+                   ON g.date_id = dd.id
+                  AND g.date_id BETWEEN $1 AND $2
+                 WHERE dd.calendar_date BETWEEN bounds.first_day AND bounds.last_day
+                 GROUP BY dd.calendar_date
+               )
+               SELECT
+                 to_char(date_trunc('${truncUnit}', calendar_date), '${format}') AS period,
+                 AVG(active_users_dau)::numeric AS avg_active_users_dau
+               FROM daily_activity
+               GROUP BY date_trunc('${truncUnit}', calendar_date)
+               ORDER BY date_trunc('${truncUnit}', calendar_date)`,
               [fromId, toId]
             ),
           ]);
